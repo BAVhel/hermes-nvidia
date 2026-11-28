@@ -169,11 +169,17 @@ _STAMP_ENTRIES = 512            # folder entries one ``stamp`` looks at
 KEPT_FILE = "kept.json"
 _SYMLINK_TAG, _JUNCTION_TAG = 0xA000000C, 0xA0000003
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_FOLDER = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
 _ABSENT = {"type": "absent"}
 # The two files the sandbox and this computer share, as a row for the whole file: id prefix, kind, label.
 _WHOLE_FILE = {CONFIG: ("cfgfile:", "config_file", "Settings file"), JOBS: ("cronfile:", "cron_file", "Cron jobs file")}
 UNCOMPARED = "could not be compared"
 NOT_REACHED = "not reached in time"  # why a revert that was told to stop skipped a row
+# Why a revert left a file in the home whose held folder is on another volume: the file could not be opened or
+# read, or its copy did not come out as the file is.
+NOT_READ = "could not be read: make the file readable, then revert again"
+NOT_COPIED = "could not be copied whole: revert again"
+HELD_COPY_PIECE = 1 << 20       # bytes read at a time of a file that is copied to a held folder on another volume
 
 
 def host_written_trees() -> tuple:
@@ -194,6 +200,15 @@ class _Swapped(Exception):
 
 class _Stopped(Exception):
     """The caller of a revert stopped waiting for it: nothing more is changed in the home."""
+
+
+class _NotHeld(Exception):
+    """A file or a folder could not be copied whole to a held folder on another volume: it stays in the home as
+    it is, and no part of a copy stays in the held folder. ``reason`` is what its row says."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _pause(seconds: float) -> None:
@@ -318,6 +333,17 @@ def _install_state(entry: dict) -> list:
 def _other_volume(exc: OSError) -> bool:
     """Whether a rename failed because the two places are on different volumes."""
     return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+
+def _make_link(path: str, target: str, *, junction: bool = False, folder: bool = False) -> None:
+    """Make a link at *path* with the target text *target*, as it is written: a junction, or a symbolic link
+    (Windows asks whether it is a link to a folder: *folder*)."""
+    if junction:
+        import _winapi
+
+        _winapi.CreateJunction(target, path)
+    else:
+        os.symlink(target, path, target_is_directory=folder)
 
 
 class _Home:
@@ -1708,16 +1734,142 @@ class _Revert:
         target = self._held() / "files" / rel
         try:
             _replace(path, target)
-        except OSError as exc:  # another volume: a file is copied over, a folder file by file (a link as a link)
-            if kind == "file":
-                _write(target, self.home.entry(path, want_bytes=os.lstat(path).st_size)[1] or b"")
-                os.unlink(path)
-            elif _other_volume(exc):
-                shutil.move(path, os.fspath(target))
-            else:
+        except OSError as exc:
+            if not _other_volume(exc) or kind not in ("file", "dir"):
                 raise
+            # The held folder is on another volume: a rename cannot take the file or the folder there. It is
+            # copied, the copy is checked, and only then does it leave the home.
+            if kind == "file":
+                self._copy_out(path, target)
+            else:
+                self._copy_tree_out(path, target)
         _tighten(target)
         return f"files/{rel}"
+
+    def _copy(self, path: str, copy: str, sync: bool) -> os.stat_result:
+        """Copy the file at *path* to *copy* in pieces of ``HELD_COPY_PIECE``, never through a link and never
+        with a change to its permissions, and read the copy back. Returns the look at the file from before the
+        first piece once the copy has the size and the SHA-256 of what was read and the file still has the size
+        and the time of that look. Anything else raises ``_NotHeld`` and leaves no copy. *sync*: the copy is
+        flushed to disk."""
+        try:
+            before = os.lstat(path)
+            source = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            raise _NotHeld(NOT_READ) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(source).st_mode):
+                raise _NotHeld(NOT_COPIED)  # swapped for something else since the look
+            read, size, written, length = hashlib.sha256(), 0, hashlib.sha256(), 0
+            try:
+                with open(copy, "wb") as out:
+                    while True:
+                        self._go()
+                        try:
+                            piece = os.read(source, HELD_COPY_PIECE)
+                        except OSError as exc:
+                            raise _NotHeld(NOT_READ) from exc
+                        if not piece:
+                            break
+                        read.update(piece)
+                        size += len(piece)
+                        out.write(piece)
+                    out.flush()
+                    if sync:
+                        os.fsync(out.fileno())
+                with open(copy, "rb") as back:
+                    for piece in iter(lambda: back.read(HELD_COPY_PIECE), b""):
+                        written.update(piece)
+                        length += len(piece)
+                after = os.lstat(path)
+            except OSError as exc:  # the held folder is full or cannot be written, or the file went meanwhile
+                raise _NotHeld(NOT_COPIED) from exc
+            if ((length, written.digest()) != (size, read.digest()) or size != before.st_size
+                    or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns)):
+                raise _NotHeld(NOT_COPIED)
+            return before
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(copy)
+            raise
+        finally:
+            os.close(source)
+
+    def _copy_out(self, path: str, target: Path) -> None:
+        """Take a file to a held folder on another volume: copied into a temp file there (``_copy``), flushed to
+        disk and renamed to its place. The file leaves the home after that, and stays when its copy fails."""
+        try:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".handback-", suffix=".tmp")
+        except OSError as exc:
+            raise _NotHeld(NOT_COPIED) from exc
+        os.close(fd)
+        try:
+            self._copy(path, tmp, sync=True)
+            self._go()
+            _replace(tmp, target)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+        try:
+            os.unlink(path)
+        except OSError:
+            with suppress(OSError):
+                os.unlink(target)  # the file is still in the home: the held folder holds only what left it
+            raise
+
+    def _copy_tree_out(self, path: str, target: Path) -> None:
+        """Take a folder to a held folder on another volume without following a link: every file is copied and
+        checked as ``_copy`` does it, a link is made again as a link, and each entry is looked at once (a loop,
+        and a stop is heard at every entry). The folder leaves the home once all of it is copied and none of its
+        files changed meanwhile; a copy that fails part-way is removed and the folder stays whole. Only what was
+        copied is removed from the home: a file that came later stays, and so does its folder."""
+        files, links, folders, stack = [], [], [], [(path, os.fspath(target))]
+        try:
+            while stack:
+                folder, copy = stack.pop()
+                try:
+                    os.mkdir(copy)
+                    with os.scandir(folder) as listing:
+                        entries = sorted((entry.name, entry.stat(follow_symlinks=False)) for entry in listing)
+                except OSError as exc:
+                    raise _NotHeld(NOT_READ if os.path.isdir(copy) else NOT_COPIED) from exc
+                folders.append(folder)
+                for name, st in entries:
+                    self._go()
+                    here, there, kind = os.path.join(folder, name), os.path.join(copy, name), _kind(st)
+                    if kind == "dir":
+                        stack.append((here, there))
+                    elif kind == "file":
+                        files.append((here, self._copy(here, there, sync=False)))
+                    elif kind == "link":
+                        try:
+                            link = os.readlink(here)
+                            _make_link(there, link[4:] if link.startswith("\\\\?\\") else link,
+                                       junction=getattr(st, "st_reparse_tag", 0) == _JUNCTION_TAG,
+                                       folder=bool(getattr(st, "st_file_attributes", 0) & _FOLDER))
+                        except OSError as exc:
+                            raise _NotHeld(NOT_COPIED) from exc
+                        links.append(here)
+                    else:
+                        raise _NotHeld(NOT_COPIED)  # a pipe, a socket or a device: nothing a copy can hold
+            for here, seen in files:
+                now = _lstat(here)
+                if now is None or (now.st_size, now.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+                    raise _NotHeld(NOT_COPIED)
+            self._go()
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        for here, _ in files:
+            os.unlink(here)
+        for here in links:
+            try:
+                os.unlink(here)
+            except OSError:
+                os.rmdir(here)  # Windows: a link to a folder
+        for folder in reversed(folders):
+            os.rmdir(folder)
 
     def _prune(self, rel: str) -> None:
         """Remove the folders a held file came in, when they are empty and were not there at switch-on."""
@@ -1790,9 +1942,13 @@ class _Revert:
         current = self.home.entry(self.home.actual(rel))[0]
         differs = current is not None and not (was is not _ABSENT and _same(was, current))
         link = current.get("link") if differs and current["type"] == "link" else None
-        held = self._hold(rel) if differs else None
-        # An env file is never put back from here: whoever pinned it at switch-on does that.
-        put_back = False if env or was is _ABSENT else self._restore(rel)
+        try:
+            held = self._hold(rel) if differs else None
+            # An env file is never put back from here: whoever pinned it at switch-on does that.
+            put_back = False if env or was is _ABSENT else self._restore(rel)
+        except _NotHeld as exc:
+            # The held folder is on another volume and the copy for it could not be made whole: the file stays.
+            return self._skip(row, exc.reason)
         if was is _ABSENT:
             self._prune(rel)
         if not (held or link or put_back):

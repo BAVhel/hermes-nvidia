@@ -1127,6 +1127,13 @@ def left_unreverted(view: dict, row_ids: list) -> str:
 
 def incomplete(view: dict, outcome: dict, turning: str = "off") -> str:
     stopped = "The sandbox is stopped. " if turning == "off" else ""
+    unread = {item.get("id") for item in outcome.get("skipped") or [] if item.get("reason") == handback.NOT_READ}
+    if unread and unread.issuperset(outcome["left"]):
+        # Every row that is left is a file the revert could not read: closing an app does not help with those.
+        one = len(outcome["left"]) == 1
+        return (f"{not_reverted(view, outcome['left'])} {stopped}{'The file' if one else 'The files'} could not be "
+                f"read: make {'it' if one else 'them'} readable, then turn {turning} again, or keep the changes "
+                f"(--keep).")
     return (f"{not_reverted(view, outcome['left'])} {stopped}Close any app using this profile's "
             f"files, then turn {turning} again.")
 
