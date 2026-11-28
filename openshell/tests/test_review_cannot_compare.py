@@ -186,7 +186,8 @@ def test_revert_puts_the_saved_copies_back_when_the_list_cannot_be_made(env, mon
     assert "error" not in done and done["problem"] == (
         f"Couldn't review the sandbox's changes ({why}). Reverted from the copies saved at switch-on: "
         "config.yaml, cron/jobs.json, scripts/backup.sh and 2 more.")
-    assert TH.tree_bytes(lay.home) == before
+    # The home is as it was at switch-on, with the lock file of the jobs file the revert held beside it.
+    assert TH.tree_bytes(lay.home) == {**before, "cron/.jobs.lock": b""}
     assert H.is_open(lay.state_dir)  # nobody listed that session: the next switch-on reviews it
 
 

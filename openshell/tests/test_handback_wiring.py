@@ -482,7 +482,8 @@ def test_a_revert_that_breaks_is_answered_from_the_saved_copies_and_turns_off(en
                                 "file:scripts/hook-injected.sh"]
     assert done["problem"] == ("Couldn't review the sandbox's changes (RuntimeError: boom). Reverted from the copies "
                                "saved at switch-on: config.yaml, cron/jobs.json, scripts/cron-injected.sh and 1 more.")
-    assert TH.tree_bytes(lay.home) == before
+    # The home is as it was at switch-on, with the lock file of the jobs file the revert held beside it.
+    assert TH.tree_bytes(lay.home) == {**before, "cron/.jobs.lock": b""}
     assert env["log"] == ["sandbox stopped", "unregistered", "clear"] and H.is_open(lay.state_dir)
 
 

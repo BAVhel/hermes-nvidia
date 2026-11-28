@@ -48,6 +48,7 @@ import errno
 import hashlib
 import io
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -59,11 +60,13 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from . import held as held_files
+
+log = logging.getLogger("openshell.handback")
 
 STATE_DIRNAME = "handback"
 VERSION = 2  # of a record. 1: a cron job's recorded payload has the fields of _JOB_FIELDS_V1; 2: those of JOB_FIELDS
@@ -165,6 +168,10 @@ _READERS = 8 if os.name == "nt" else 1  # files read at a time after a listing (
 _MAX_REFERENCED = 200
 _SWAP_RETRIES = 3               # looks at a file that was replaced (by rename) between the look and the read
 _REREADS, _REREAD_PAUSE = 2, 0.05  # a settings file that does not parse is read again: a writer may be mid-way
+# The lock file Hermes holds, exclusively, while it loads, changes and saves the jobs file. A revert holds it too.
+JOBS_LOCK = "cron/.jobs.lock"
+JOBS_LOCK_WAIT = 5.0            # seconds a revert waits for that lock before it goes on without it
+_JOBS_LOCK_POLL = 0.05          # seconds between two tries for it
 _STAMP_ENTRIES = 512            # folder entries one ``stamp`` looks at
 KEPT_FILE = "kept.json"
 _SYMLINK_TAG, _JUNCTION_TAG = 0xA000000C, 0xA0000003
@@ -2229,10 +2236,87 @@ class _Revert:
             except (TypeError, ValueError, OverflowError):  # no interval, or no readable last run
                 job.pop("next_run_at", None)
 
+    @staticmethod
+    def _flock(fd: int, on: bool) -> bool:
+        """Take (*on*) or give back the lock on the open lock file *fd*, the way Hermes does: an exclusive
+        ``flock`` where the system has one, a lock on the first byte on Windows. One try, without waiting; False
+        when another process holds it."""
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK if on else msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if on else fcntl.LOCK_UN)
+            return True
+        except (ImportError, OSError):
+            return False
+
+    def _open_jobs_lock(self) -> Optional[int]:
+        """Open the lock file of the jobs file (``JOBS_LOCK``), and make it and its folder when they are not
+        there, as Hermes does. None when it cannot be opened, or when a link is at its place or on the way to it:
+        nothing is opened through a link."""
+        if not self.home.plain_parents(JOBS_LOCK):
+            return None
+        folder, path = self.home.actual(os.path.dirname(JOBS_LOCK)), self.home.actual(JOBS_LOCK)
+        try:
+            if _kind_at(folder) == "absent":
+                self._go()
+                os.mkdir(folder)
+            if _kind_at(path) not in ("file", "absent"):
+                return None
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                         0o600)
+        except OSError:
+            return None
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return fd
+
+    @contextmanager
+    def _jobs_locked(self):
+        """Hold the lock every Hermes command holds while it loads, changes and saves the jobs file, from before
+        this revert reads that file until after it wrote it. A job another command saves is then either in the
+        file this revert reads or saved after this revert's write. The lock is waited for ``JOBS_LOCK_WAIT``
+        seconds at most, and not at all once the caller stopped waiting. A revert that does not get the lock goes
+        on without it, as Hermes does, and says so in the log: a lock never holds a switch-off up."""
+        fd, locked = self._open_jobs_lock(), False
+        try:
+            deadline = time.monotonic() + JOBS_LOCK_WAIT
+            while fd is not None:
+                self._go()
+                locked = self._flock(fd, True)
+                left = deadline - time.monotonic()
+                if locked or left <= 0:
+                    break
+                _pause(min(_JOBS_LOCK_POLL, left))
+            if not locked:
+                log.warning("hand-back: the lock of the jobs file (%s) could not be taken: the revert goes on "
+                            "without it", JOBS_LOCK)
+            yield
+        finally:
+            if fd is not None:
+                if locked:
+                    self._flock(fd, False)
+                os.close(fd)
+
+    def cron_file(self, row: dict) -> None:
+        """The jobs file as a whole, put back under the lock of the jobs file."""
+        with self._jobs_locked():
+            self.file(row)
+
     def cron_jobs(self, rows: list[dict]) -> None:
+        """The jobs of *rows*, each put back in the jobs file, under the lock of the jobs file."""
+        if rows:
+            with self._jobs_locked():
+                self._edit_jobs(rows)
+
+    def _edit_jobs(self, rows: list[dict]) -> None:
         path = self.home.actual(JOBS)
-        if not rows:
-            return
         parsed = _parse_jobs(self.home.entry(path, want_bytes=COPY_MAX_FILE)[1]) if self.home.plain_parents(JOBS) else None
         if parsed is None:
             return self._skip(rows, "cron/jobs.json cannot be edited")
@@ -2300,7 +2384,7 @@ class _Revert:
         for row in of("install_"):
             self._try(self.install, row)
         for row in of("config_file", "cron_file", "file_", "env_"):
-            self._try(self.file, row)
+            self._try(self.cron_file if row["kind"] == "cron_file" else self.file, row)
         self._try(self.config_keys, of("config_added", "config_changed", "config_removed"))
         self._try(self.cron_jobs, of("cron_new", "cron_changed", "cron_removed"))
         for row in of("folder_"):
