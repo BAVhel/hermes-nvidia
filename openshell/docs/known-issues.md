@@ -333,6 +333,13 @@ The launcher keeps a copy of each script, hook file and named program for Revert
 file and 128 MB in all. A larger file that the sandbox changed is listed as "No copy kept".
 See [Review changes at switch-off](switching-off.md#limits).
 
+### Windows: a link that Revert cannot make again
+
+Revert makes a link again that the profile had at switch-on and the sandbox changed or removed.
+On Windows a symbolic link needs a right that most accounts do not have. A link to a folder is then
+made as a junction. A link to a file, or a link with a relative target, is not made: the message
+names the link and its target, and you create it yourself.
+
 ### A sandboxed agent can turn usage sharing on
 
 A sandboxed agent can edit its own profile's `config.yaml` and so turn usage sharing on.

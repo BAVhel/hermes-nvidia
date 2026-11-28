@@ -180,6 +180,8 @@ NOT_REACHED = "not reached in time"  # why a revert that was told to stop skippe
 NOT_READ = "could not be read: make the file readable, then revert again"
 NOT_COPIED = "could not be copied whole: revert again"
 HELD_COPY_PIECE = 1 << 20       # bytes read at a time of a file that is copied to a held folder on another volume
+LINK_NOT_MADE = "the link could not be put back"  # why a revert skipped a link of the profile's own that is gone
+_LINK_TEXT_MAX = 4096           # characters of a link target that are looked at part by part (``_plain_folder``)
 
 
 def host_written_trees() -> tuple:
@@ -346,6 +348,45 @@ def _make_link(path: str, target: str, *, junction: bool = False, folder: bool =
         os.symlink(target, path, target_is_directory=folder)
 
 
+def _plain_folder(path: str) -> bool:
+    """Whether *path* is a folder on a drive of this computer that no link leads to. Each part is looked at by
+    itself and nothing is followed; a share or a device is never looked at, and neither is a text longer than
+    ``_LINK_TEXT_MAX``."""
+    path = os.path.normpath(path)
+    drive, rest = os.path.splitdrive(path)
+    if len(path) > _LINK_TEXT_MAX or not os.path.isabs(path) or (os.name == "nt" and drive[1:] != ":"):
+        return False
+    here = drive + os.sep
+    for part in filter(None, rest.split(os.sep)):
+        here = os.path.join(here, part)
+        if _kind_at(here) != "dir":
+            return False
+    return True
+
+
+def _link_as_recorded(path: str, was: dict) -> None:
+    """Make the link the record *was* describes at *path*, with the recorded target text (a relative target
+    stays relative). On Windows the record says which of the two the link is (``junction``) and whether it
+    leads to a folder (``folder``). A record without the two fields is a symbolic link, to a folder when its
+    target is one at this moment (``_plain_folder``). A symbolic link needs a right most Windows users lack:
+    where it is refused and the target is a folder named in full, a junction is made, which leads to the same
+    place and needs no right."""
+    target = was.get("link") or ""
+    if not target:
+        raise OSError(errno.EINVAL, "no target was recorded")
+    if os.name != "nt":
+        return _make_link(path, target)
+    if was.get("junction"):
+        return _make_link(path, target, junction=True)
+    folder = was["folder"] if "folder" in was else _plain_folder(os.path.join(os.path.dirname(path), target))
+    try:
+        _make_link(path, target, folder=bool(folder))
+    except OSError:
+        if not (folder and os.path.isabs(target)):
+            raise
+        _make_link(path, target, junction=True)
+
+
 class _Home:
     """A profile home: names as Hermes writes them -> what is on disk (without case where the file system
     ignores it), and the look at one entry."""
@@ -391,6 +432,10 @@ class _Home:
             except OSError:
                 target = ""
             entry["link"] = target[4:] if target.startswith("\\\\?\\") else target
+            # Which of the two a Windows link is, and whether it leads to a folder: a revert that makes the link
+            # again needs both. A record without the two fields is read as well (``_link_as_recorded``).
+            entry["junction"] = getattr(st, "st_reparse_tag", 0) == _JUNCTION_TAG
+            entry["folder"] = bool(getattr(st, "st_file_attributes", 0) & _FOLDER)
             try:
                 entry["outside"] = not _inside(self.path, _resolve(path))
             except (OSError, ValueError):
@@ -1590,7 +1635,7 @@ class _Diff:
             label = ("Program file" if known.get("ref") else "Hook approvals" if rel == ALLOWLIST
                      else TIER1_TREES.get(_tree_of(rel) or "", "File"))
             self.rows.append(_row(f"file:{rel}", f"file_{what}", label, rel, what, state=state, rel=rel,
-                                  can_restore=what == "new" or bool(was.get("copy"))))
+                                  can_restore=what == "new" or bool(was.get("copy")) or was["type"] == "link"))
         else:
             label = TIER2_FILES.get(rel) or TIER2_TREES.get(rel.split("/")[0], "File")
             self.items.append(_row(f"t2:{rel}", f"file_{what}", label, rel, what, tier=2, state=state, rel=rel,
@@ -1701,6 +1746,7 @@ class _Revert:
         self.left: list[str] = []
         self.unreverted: list[str] = []  # the profile's own files left as the sandbox changed them: no copy
         self.reinstall: list[str] = []   # installs the profile had at switch-on that were moved out
+        self.relink: list[dict] = []     # links the profile had at switch-on that could not be made again
 
     def _held(self) -> Path:
         if self.dir is None:
@@ -1911,10 +1957,60 @@ class _Revert:
         self.skipped += [{"id": row["id"], "reason": reason} for row in rows]
         self.left += [row["id"] for row in rows if left and row["tier"] == 1]
 
+    def _relink(self, rel: str, was: dict) -> bool:
+        """Make the link the record has at *rel* again (``_link_as_recorded``), in a folder that is made again
+        when it is gone. False when the link cannot be made: ``relink`` then names it and its target."""
+        self._go()
+        try:
+            parts = rel.split("/")[:-1]
+            for n in range(1, len(parts) + 1):
+                folder = self.home.actual("/".join(parts[:n]))
+                if _kind_at(folder) == "absent":
+                    os.mkdir(folder)
+            _link_as_recorded(self.home.actual(rel), was)
+        except (OSError, NotImplementedError, ValueError):
+            self.relink.append({"path": rel, "target": was.get("link") or ""})
+            return False
+        return True
+
+    def _link_back(self, row: dict, rel: str, was: dict) -> None:
+        """The profile had a link of its own at *rel* at switch-on and the session changed it. What is there is
+        taken out (a link is removed, a file or a folder is held) and the recorded link is made again: it is the
+        user's own, wherever it points. When it cannot be made, what the sandbox put there is still out of the
+        profile; the row is reverted without a restore, and the answer names the link and its target."""
+        current = self.home.entry(self.home.actual(rel), read=False)[0]
+        if current is not None and _same(was, current):
+            return self._skip(row, "not changed", left=False)
+        theirs = current.get("link") if current is not None and current["type"] == "link" else None
+        try:
+            held = self._hold(rel)
+        except _NotHeld as exc:
+            return self._skip(row, exc.reason)
+        if self._relink(rel, was):
+            return self._done(row, "restored", True, held=held, link=theirs)
+        if current is None:
+            # Nothing of the sandbox's was there to take out and the link could not be made: nothing was done.
+            return self._skip(row, LINK_NOT_MADE, left=False)
+        self._done(row, "held" if held else "removed", False, held=held, link=theirs)
+
+    def _below_own_link(self, rel: str) -> bool:
+        """Whether the first link above *rel* is one the record has, with the target it had at switch-on."""
+        parts = rel.split("/")[:-1]
+        for n in range(1, len(parts) + 1):
+            above = "/".join(parts[:n])
+            current = self.home.entry(self.home.actual(above), read=False)[0]
+            if current is not None and current["type"] == "link":
+                was = self.found.before.get(self.home.fold(above), (above, _ABSENT))[1]
+                return _same(was, current)
+        return False
+
     def link(self, row: dict) -> None:
         rel = row["_rel"]
         if not self.home.plain_parents(rel):
             return self._skip(row, "a link is in the way")
+        was = self.found.before.get(self.home.fold(rel), (rel, _ABSENT))[1]
+        if was["type"] == "link":
+            return self._link_back(row, rel, was)
         if _kind_at(self.home.actual(rel)) == "link":
             self._hold(rel)
         prefix = self.home.fold(rel)
@@ -1928,8 +2024,14 @@ class _Revert:
         be read, an env file, or (when named) a new file among the text the agent reads."""
         rel = row["_rel"]
         if not self.home.plain_parents(rel):
+            if self._below_own_link(rel):
+                # A link of the profile's own stands above this path again: what the sandbox had here left the
+                # profile with the folder that was in the link's place.
+                return self._skip(row, "not changed", left=False)
             return self._skip(row, "a link is in the way")
         was = self.found.before.get(self.home.fold(rel), (rel, _ABSENT))[1]
+        if was["type"] == "link":
+            return self._link_back(row, rel, was)
         env = row["kind"].startswith("env_")
         if not env and was is not _ABSENT and not was.get("copy") and (row["tier"] == 2 or row["kind"] == "file_removed"):
             return self._skip(row, "no copy to restore", left=row["kind"] != "file_removed")
@@ -2153,6 +2255,7 @@ class _Revert:
         return {"open": True, "reverted": reverted, "skipped": self.skipped, "left": sorted(self.left),
                 **({"unreverted": sorted(self.unreverted)} if self.unreverted else {}),
                 **({"reinstall": sorted(self.reinstall)} if self.reinstall else {}),
+                **({"relink": self.relink} if self.relink else {}),
                 "held": str(self.dir) if self.dir is not None else None, "results": [self.results[i] for i in reverted]}
 
 
@@ -2169,6 +2272,9 @@ def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = 
     the profile's own file, changed, with no copy to put back (``NO_COPY_REVERT``); they hold nothing up.
     ``reinstall`` (only when there are any) names the installs the profile had at switch-on that differed and
     were moved out: they are not put back, and the servers have to be installed again.
+    A link the profile had at switch-on is made again with its recorded target, whatever the session left in its
+    place. ``relink`` (only when there are any) names the links that could not be made, each ``{"path",
+    "target"}``: what the sandbox put there is out of the profile, and the user makes the link.
     Once *stop* is set nothing more is changed in the home: the rows not reached are skipped and in ``left``."""
     found = _Diff(home, state_dir)
     if not found.open:

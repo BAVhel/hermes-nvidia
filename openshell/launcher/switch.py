@@ -1150,6 +1150,20 @@ def unfinished(view: dict, left: list, turning: str = "off") -> str:
             f"keep the changes (--keep) to turn {turning} without it.")
 
 
+def link_again(items: list) -> str:
+    """What a revert says about the links the profile had at switch-on that it could not make again: each with
+    its target, three at most and each text cut at 120 characters, so the user can make them."""
+    def cut(text) -> str:
+        text = str(text)
+        return text if len(text) <= 120 else text[:117] + "..."
+
+    shown = [f"{cut(item.get('path'))} -> {cut(item.get('target'))}" for item in items[:3]]
+    listed = ", ".join(shown) + (f" and {len(items) - 3} more" if len(items) > 3 else "")
+    one = len(items) == 1
+    return (f"Couldn't put back {'1 link' if one else f'{len(items)} links'}: {listed}. "
+            f"Create {'it' if one else 'them'} again.")
+
+
 def install_again(rels: list) -> str:
     """What a revert says about the MCP server installs it moved out that the profile had at switch-on."""
     shown = [str(rel).rpartition("/")[2] for rel in rels]
@@ -1362,6 +1376,10 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
         # Installs the profile had that the sandbox changed: moved out with the rest, and nothing takes their place.
         result.update(reinstall=reinstall,
                       problem=" ".join(filter(None, [result.get("problem"), install_again(reinstall)])))
+    relink = list(outcome.get("relink") or [])
+    if relink:
+        # Links the profile had that the revert could not make again: the sandbox's version is out, and named.
+        result.update(relink=relink, problem=" ".join(filter(None, [result.get("problem"), link_again(relink)])))
     if outcome["left"]:
         if answer != "keep":
             # A revert that was told to stop left rows for another cause than a file in use, and says so.
