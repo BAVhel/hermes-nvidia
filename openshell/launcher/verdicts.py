@@ -23,7 +23,9 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Optional
 
@@ -31,6 +33,13 @@ VERDICTS_FILE = "verdicts.json"
 FORMAT = 1
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_REQUESTS_PER_POLL = 20
+# The sandbox fills the requests folder as it likes: one poll looks at this many of its entries, and the rest wait
+# for a later poll.
+MAX_ENTRIES_PER_POLL = 1000
+# A request file is opened without following a link and without waiting for the far end of a pipe, where the system
+# has a flag for it: the sandbox can put either in the file's place after the listing.
+_OPEN_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+               | getattr(os, "O_NOFOLLOW", 0))
 DEFAULT_WAIT = 120.0           # a request that does not say how long its hook waits
 MAX_WAIT = 600.0
 REQUEST_TTL = 600.0          # request answers are kept this long (the hook waits at most a few minutes)
@@ -152,35 +161,82 @@ class Verdicts:
 
 
 def read_requests(directory: Optional[Path], now: Optional[float] = None) -> list[dict]:
-    """Take (read and delete) the hook's request files, oldest first; malformed ones are dropped."""
+    """Take (read and delete) the hook's request files, oldest first; malformed ones are dropped.
+
+    The sandbox writes this folder while the launcher reads it, so an entry can change or go between the listing
+    and the look at it. One poll looks at ``MAX_ENTRIES_PER_POLL`` entries at most, each once; the rest wait for a
+    later poll, and oldest first holds among the entries looked at. Nothing the folder holds makes a poll raise."""
     if directory is None:
         return []
     now = time.time() if now is None else now
-    try:
-        entries = [e for e in os.scandir(directory) if e.is_file()]
-    except OSError:
-        return []
     out = []
     taken = 0
-    for entry in sorted(entries, key=lambda e: e.stat().st_mtime):
-        name = entry.name
+    for modified, name, path, size in sorted(_plain_files(directory)):
         if name.endswith(".tmp"):
-            if now - entry.stat().st_mtime > 60:  # a writer that died mid-write
-                _unlink(entry.path)
+            if now - modified > 60:  # a writer that died mid-write
+                _unlink(path)
             continue
         if taken >= MAX_REQUESTS_PER_POLL:
             break
         taken += 1
         rid = name[:-5] if name.endswith(".json") else ""
+        raw = b"" if size > MAX_REQUEST_BYTES else _read(path)
+        _unlink(path)
         try:
-            raw = b"" if entry.stat().st_size > MAX_REQUEST_BYTES else Path(entry.path).read_bytes()
-        except OSError:
-            raw = b""
-        _unlink(entry.path)
-        request = parse_request(rid, raw)
+            request = parse_request(rid, raw)
+        except Exception:
+            # The file is deleted and the requests taken before it are in ``out``: a request that cannot be parsed
+            # is dropped like any other malformed one, and the poll goes on.
+            request = None
         if request is not None:
             out.append(request)
     return out
+
+
+def _plain_files(directory) -> list[tuple]:
+    """(modified, name, path, size) of the plain files among the first ``MAX_ENTRIES_PER_POLL`` entries of
+    *directory*, from one look at each that follows no link. An entry that is gone by the time it is looked at, or
+    that cannot be looked at, is passed over. A link, a pipe or an empty folder is never a request and is removed
+    with one call, so it does not use up the looks of every later poll; a folder that holds something stays."""
+    found = []
+    try:
+        with os.scandir(directory) as listing:
+            for entry in islice(listing, MAX_ENTRIES_PER_POLL):
+                try:
+                    status = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(status.st_mode):
+                    found.append((status.st_mtime, entry.name, entry.path, status.st_size))
+                else:
+                    _discard(entry.path, status.st_mode)
+    except OSError:
+        pass  # no folder, or a listing that ended early: the entries looked at so far are still taken
+    return found
+
+
+def _read(path) -> bytes:
+    """The bytes of a request file; nothing when it is gone, is not a plain file when it is opened, or holds
+    more than ``MAX_REQUEST_BYTES`` (the size the listing gave is the size at that moment only)."""
+    try:
+        fd = os.open(path, _OPEN_FLAGS)
+    except OSError:
+        return b""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b""
+        chunks, size = [], 0
+        while size <= MAX_REQUEST_BYTES:
+            chunk = os.read(fd, MAX_REQUEST_BYTES + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+    return b"".join(chunks) if size <= MAX_REQUEST_BYTES else b""
 
 
 def parse_request(rid: str, raw: bytes) -> Optional[dict]:
@@ -188,7 +244,7 @@ def parse_request(rid: str, raw: bytes) -> Optional[dict]:
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):  # also a text nested deeper than the parser goes
         return None
     if not isinstance(data, dict) or data.get("kind") not in ("access", "network"):
         return None
@@ -198,18 +254,18 @@ def parse_request(rid: str, raw: bytes) -> Optional[dict]:
            ("strong", "weak", "candidate") else "strong"}
     try:
         out["t"] = float(data.get("t") or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         out["t"] = 0.0
     try:  # how long the hook waits (its budget under core's hook timeout)
         out["wait"] = min(max(float(data.get("wait")), 0.0), MAX_WAIT)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         out["wait"] = DEFAULT_WAIT
     if data.get("zero_wait") is True and out["strength"] == "candidate":
         # a call that SUCCEEDED: the launcher looks at OpenShell's records once and never waits for one to come
         out["zero_wait"] = True
         try:  # when the call ended (the hook's clock): its own time window is ``t`` .. ``until``
             out["until"] = float(data.get("until") or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             out["until"] = 0.0
     if data["kind"] == "access":
         if data.get("succeeded") is True:
@@ -218,7 +274,7 @@ def parse_request(rid: str, raw: bytes) -> Optional[dict]:
         from .layout import names_local_path
 
         paths = []
-        for item in (data.get("paths") or [])[:4]:
+        for item in _first_four(data.get("paths")):
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or len(item["path"]) > 1024:
                 continue
             if not names_local_path(item["path"]):
@@ -232,7 +288,7 @@ def parse_request(rid: str, raw: bytes) -> Optional[dict]:
         out["paths"] = paths
     else:
         hosts = []
-        for item in (data.get("hosts") or [])[:4]:
+        for item in _first_four(data.get("hosts")):
             if not isinstance(item, dict) or not isinstance(item.get("host"), str) or len(item["host"]) > 253:
                 continue
             port = item.get("port")
@@ -249,8 +305,25 @@ def _short(value, limit: int) -> Optional[str]:
     return value[:limit] if isinstance(value, str) and value else None
 
 
+def _first_four(value) -> list:
+    """The first four items of a list the sandbox wrote; nothing for any other value."""
+    return value[:4] if isinstance(value, list) else []
+
+
 def _unlink(path) -> None:
     try:
         os.unlink(path)
+    except OSError:
+        pass
+
+
+def _discard(path, mode: int) -> None:
+    """Remove an entry that is no plain file with one call that follows no link: an empty folder goes, a folder
+    that holds something stays."""
+    try:
+        if stat.S_ISDIR(mode):
+            os.rmdir(path)
+        else:
+            os.unlink(path)
     except OSError:
         pass
