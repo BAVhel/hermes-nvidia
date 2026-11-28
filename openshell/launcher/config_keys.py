@@ -518,6 +518,23 @@ def sweep(home) -> list[str]:
     return removed
 
 
+MOVE_TRIES = 3  # times a move starts: once, and again after another command's save (the count a revert uses)
+_SAVING = "Another command is saving {}. The key is still in config.yaml; move it again."
+_SAVED_AFTER = "Another command is saving config.yaml. The key is in .env; move it again to finish."
+
+
+class _SavedMeanwhile(Exception):
+    """Another command saved the named file after this move read it. Nothing was written over the file."""
+
+
+def _bytes_at(path: Path) -> Optional[bytes]:
+    """The bytes of the file at *path*, or None when no file is there."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def move_to_env(home, items: Optional[Iterable[dict]] = None) -> list[str]:
     """Move the keys *items* (rows of ``inline_keys`` that have an ``env``; every such key when None) from the
     ``config.yaml`` of the profile home *home* to its ``.env``. Returns the places moved. Call it with the
@@ -531,12 +548,35 @@ def move_to_env(home, items: Optional[Iterable[dict]] = None) -> list[str]:
     A stop between the two writes (the process ended, the power went) leaves each key in ``.env`` and in
     ``config.yaml`` and nowhere else. The switch still refuses, the page still names the key, and the next
     move finds the variable in ``.env`` as it is and finishes with the config. A place that no longer holds a
-    key is skipped. A file that cannot be read or written raises ``MoveError`` with a sentence that says so."""
+    key is skipped. A file that cannot be read or written raises ``MoveError`` with a sentence that says so.
+
+    Other Hermes commands save both files at any time, so each file is read again right before it is written.
+    When it does not hold the bytes the move was made from, nothing is written over it and the move starts
+    again from what is there, so a setting or a variable another command saved stays. After ``MOVE_TRIES``
+    starts ``MoveError`` names the file another command is saving. A file is put back as it was only while it
+    still holds what this move wrote; one another command saved since is left as that command wrote it."""
+    home = Path(home)
+    sweep(home)
+    named = None if items is None else list(items)  # read once: a move that starts again names the same keys
+    env_write: dict = {}  # what this call wrote to .env (``put``) and what was there before (``was``)
+    for start in range(MOVE_TRIES):
+        try:
+            return _move_once(home, named, env_write)
+        except _SavedMeanwhile as saved:
+            log.info("%s was saved by another command while a key was moved", saved)
+            if start == MOVE_TRIES - 1:
+                raise MoveError(_SAVING.format(saved)) from None
+    return []
+
+
+def _move_once(home: Path, items: Optional[list], env_write: dict) -> list[str]:
+    """One start of ``move_to_env``: both files read, ``.env`` written, the config written, both read back.
+    Raises ``_SavedMeanwhile`` with the name of a file that another command saved between this start's read of
+    it and its write; nothing was written over that file. *env_write* is the caller's note of this call's write
+    to ``.env``: a later start puts ``.env`` back as it was before the first one wrote it."""
     from hermes_cli.config_backend import config_exists, read_config_doc, write_config_document
 
-    home = Path(home)
     config_path, env_path = home / CONFIG_FILE, home / ENV_FILE
-    sweep(home)
     try:
         there = config_exists(config_path)
         config_bytes = config_path.read_bytes() if there else b""
@@ -586,25 +626,40 @@ def move_to_env(home, items: Optional[Iterable[dict]] = None) -> list[str]:
             holder["key_env"] = variable
         moved.append(item["path"])
 
-    def env_back() -> None:
-        if env_bytes is None:
+    def env_back() -> bool:
+        """Put ``.env`` back as it was before this call wrote it. False when another command saved the file
+        since: it is left as that command wrote it."""
+        if not env_write:
+            return True
+        if _bytes_at(env_path) != env_write["put"]:
+            return False
+        if env_write["was"] is None:
             env_path.unlink(missing_ok=True)
         else:
-            _write_whole(env_path, env_bytes)
+            _write_whole(env_path, env_write["was"])
+        env_write.clear()
+        return True
 
     if lines:
         joined = env_text + ("" if not env_text or env_text.endswith("\n") else "\n") + "\n".join(lines) + "\n"
         try:
+            if _bytes_at(env_path) != env_bytes:  # read again right before the write; only the bytes are compared
+                raise _SavedMeanwhile(ENV_FILE)
             _write_whole(env_path, joined.encode("utf-8"))
         except OSError:
             raise MoveError(f"{ENV_FILE} can't be written. {_IN_USE}") from None
+        env_write.update(was=env_bytes, put=joined.encode("utf-8"))
         unread = _not_read_back(env_path, secrets)
         if unread:
             # Hermes would read another value than the key: the env file goes back as it was, the config is untouched.
-            env_back()
+            if not env_back():
+                raise MoveError(_SAVING.format(ENV_FILE))
             raise MoveError(f"{', '.join(unread)} could not be written to .env as it is; nothing was moved")
     try:
+        if _bytes_at(config_path) != config_bytes:  # read again right before the write
+            raise _SavedMeanwhile(CONFIG_FILE)
         write_config_document(config_path, config)
+        config_put = config_path.read_bytes()  # what this move wrote: the put-back below goes by it
     except OSError:
         raise MoveError(f"{CONFIG_FILE} can't be written. {_IN_USE} The key is now in .env as well; move it "
                         f"again to finish.") from None
@@ -613,10 +668,13 @@ def move_to_env(home, items: Optional[Iterable[dict]] = None) -> list[str]:
     except Exception:
         after = None
     if not isinstance(after, dict) or {item["path"] for item in inline_keys(after)} & set(moved):
-        # The write did not take the keys out: both files go back as they were, from memory.
+        # The write did not take the keys out: both files go back as they were, from memory. Each goes back only
+        # while it still holds what this move wrote.
+        if _bytes_at(config_path) != config_put:
+            raise MoveError(_SAVED_AFTER)
         _write_whole(config_path, config_bytes, config_mode)
-        if lines:
-            env_back()
+        if not env_back():
+            raise MoveError(_SAVING.format(ENV_FILE))
         raise MoveError(f"{CONFIG_FILE} still holds the key after it was written; nothing was moved")
     log.info("moved %d key(s) from %s to %s", len(moved), config_path, env_path)
     return moved

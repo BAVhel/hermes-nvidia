@@ -340,11 +340,14 @@ On Windows a symbolic link needs a right that most accounts do not have. A link 
 made as a junction. A link to a file, or a link with a relative target, is not made: the message
 names the link and its target, and you create it yourself.
 
-### A setting saved in the instant Revert replaces `config.yaml`
+### A setting saved in the instant Revert or a key move replaces the file
 
 Revert reads `config.yaml` again right before it replaces the file, so a setting another Hermes
 command saves while Revert runs stays. A save that lands in the instant between that look and the
 replacement is lost: Hermes has no lock for `config.yaml` that both commands take.
+
+The move of a key to `.env` reads `config.yaml` and `.env` again in the same way before it writes
+each, and a setting or a variable saved in that instant is lost in the same way.
 
 Reminders are edited under Hermes's own lock for `cron/jobs.json`. The same instant exists for them
 only when another command holds that lock for more than five seconds.
