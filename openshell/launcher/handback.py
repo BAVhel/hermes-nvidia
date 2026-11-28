@@ -172,6 +172,8 @@ _REREADS, _REREAD_PAUSE = 2, 0.05  # a settings file that does not parse is read
 JOBS_LOCK = "cron/.jobs.lock"
 JOBS_LOCK_WAIT = 5.0            # seconds a revert waits for that lock before it goes on without it
 _JOBS_LOCK_POLL = 0.05          # seconds between two tries for it
+_SAVE_TRIES = 3                 # times a revert edits a shared file: once, and again after another command's save
+SAVED_MEANWHILE = "another command is saving {}: try again"  # why a revert skipped a row after those tries
 _STAMP_ENTRIES = 512            # folder entries one ``stamp`` looks at
 KEPT_FILE = "kept.json"
 _SYMLINK_TAG, _JUNCTION_TAG = 0xA000000C, 0xA0000003
@@ -2174,31 +2176,136 @@ class _Revert:
                               left=False)
         self._done(row, "restored" if back else "held", back, held=f"files/{root}" if moved else None)
 
+    def _look(self, rel: str) -> tuple:
+        """What is at the shared file *rel* at this moment: ``(kind, bytes)``. The bytes are None for anything but
+        a file, and for a file that cannot be read whole (it is over ``COPY_MAX_FILE``, or reading it fails)."""
+        if not self.home.plain_parents(rel):
+            return "link", None
+        entry, data = self.home.entry(self.home.actual(rel), want_bytes=COPY_MAX_FILE)
+        return (entry["type"] if entry else "absent"), data
+
+    @staticmethod
+    def _prepared(path: str, data: bytes, mode: int) -> str:
+        """*data* in a temp file beside *path*, flushed to disk, with *mode*: one rename away from being the file."""
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".handback-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name != "nt":
+                os.chmod(tmp, mode)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return tmp
+
+    def _swap(self, rel: str, seen: tuple, data: Optional[bytes], mode: int = 0o600, *, hold: bool = False) -> bool:
+        """Put *data* in the place of the shared file *rel* (None: remove the file), when the file is still what
+        *data* was made from (*seen*, a ``_look``). Other Hermes commands read and save this file at any time, so
+        the steps are in this order: the new file is written beside it and flushed; with *hold* the bytes that are
+        about to be replaced go to the held folder and are read back; the file is looked at a second time; and
+        only when it is still *seen* does one rename put the new file in place. The file is never absent on the
+        way. False when another command saved the file after *seen* was read: nothing in the home is changed, and
+        the caller makes its edit again from the new bytes, so that save stays."""
+        path, tmp, copy = self.home.actual(rel), None, None
+        self._go()
+        try:
+            if data is not None:
+                tmp = self._prepared(path, data, mode)
+            if hold and seen[1] is not None:
+                _private_dir(self._held(), os.path.dirname(f"files/{rel}"))
+                copy = self._held() / "files" / rel
+                _write(copy, seen[1])
+                if _read_bytes(copy) != seen[1]:
+                    raise OSError(errno.EIO, "the held copy is not whole", os.fspath(copy))
+            if self._look(rel) != seen:
+                if copy is not None:  # nothing was replaced: no copy of it is kept
+                    with suppress(OSError):
+                        os.unlink(copy)
+                return False
+            if tmp is None:
+                os.unlink(path)
+            else:
+                _replace(tmp, path)
+                tmp = None
+            return True
+        finally:
+            if tmp is not None:
+                with suppress(OSError):
+                    os.unlink(tmp)
+
+    def shared_file(self, row: dict) -> None:
+        """config.yaml or the jobs file as one row for the whole file. Where the record has the file and a whole
+        copy of it, that copy takes the place of what is there with one rename (``_swap``): the sandbox's version
+        is in the held folder before, and the file is never absent. The jobs file is put back under its lock.
+        Everything else goes the way of any file (``file``): no file in the record (what is there is moved out),
+        no copy to put back, or something there that is no file that can be read whole."""
+        rel = row["_rel"]
+        if rel != JOBS:
+            return self._put_whole(row)
+        with self._jobs_locked():
+            self._put_whole(row)
+
+    def _put_whole(self, row: dict) -> None:
+        """What ``shared_file`` does for its row, the lock of the jobs file aside."""
+        rel = row["_rel"]
+        if not self.home.plain_parents(rel):
+            return self._skip(row, "a link is in the way")
+        base_rel, was = self.found.before.get(self.home.fold(rel), (rel, _ABSENT))
+        data = _read_bytes(self.store / "base" / base_rel) if was.get("copy") else None
+        whole = data is not None and hashlib.sha256(data).hexdigest() == was.get("sha256")
+        for _ in range(_SAVE_TRIES):
+            seen = self._look(rel)
+            if seen[0] == "file" and was.get("copy") and not whole and NO_COPY_REVERT == "leave":
+                # The copy is not what was recorded, so nothing can take the file's place: it stays, as a file
+                # of the profile without a copy does, and the profile is never without its settings or its jobs.
+                self.unreverted.append(row["id"])
+                return self._skip(row, "no copy to restore: left as the sandbox changed it", left=False)
+            if not whole or seen[0] not in ("file", "absent") or seen == ("file", None):
+                return self.file(row)
+            parts = base_rel.split("/")[:-1]
+            for n in range(1, len(parts) + 1):
+                folder = self.home.actual("/".join(parts[:n]))
+                if _kind_at(folder) == "absent":
+                    self._go()
+                    os.mkdir(folder)
+            if self._swap(rel, seen, data, was.get("mode") or 0o600, hold=True):
+                return self._done(row, "restored", True, held=f"files/{rel}" if seen[0] == "file" else None)
+        self._skip(row, SAVED_MEANWHILE.format(rel))
+
     def config_keys(self, rows: list[dict]) -> None:
+        """The settings of *rows*, each put back in config.yaml. The file is replaced only while it still holds
+        the bytes the edit was made from (``_swap``): after a save by another command the edit is made again from
+        the new bytes, ``_SAVE_TRIES`` times at most, and then the rows are skipped and count as left. The held
+        folder gets the whole file that was replaced: the bytes of the last look."""
         path = self.home.actual(CONFIG)
         if not rows:
             return
-        if not self.home.plain_parents(CONFIG) or _kind_at(path) != "file":
-            return self._skip(rows, "a link is in the way")
-        current = self.home.entry(path, want_bytes=COPY_MAX_FILE)[1]
         base = _read_bytes(self.store / "base" / CONFIG)
-        try:
-            text = _edit_config(current or b"", base, [row["_path"] for row in rows], self.found.base_doc)
-        except Exception:  # the editor could not load or write it: nothing was changed
-            return self._skip(rows, "config.yaml cannot be edited")
         was = self.found.before.get(self.home.fold(CONFIG), (CONFIG, _ABSENT))[1]
-        if (was.get("copy") and hashlib.sha256(base).hexdigest() == was.get("sha256")
-                and _parse_config(text) == _parse_config(base) != None):  # noqa: E711
-            # With these rows put back no setting differs from the saved copy any more: the file is written as
-            # that copy, byte for byte (the editor alone would keep an empty line or a comment the sandbox's
-            # block came with).
-            text = base
-        self._go()
-        _private_dir(self._held(), "files")
-        _write(self._held() / "files" / CONFIG, current or b"")  # the sandbox's whole file, as it was
-        _write(path, text, stat.S_IMODE(os.lstat(path).st_mode))
-        for row in rows:
-            self._done(row, "restored", True, held=f"files/{CONFIG}")
+        for _ in range(_SAVE_TRIES):
+            seen = self._look(CONFIG)
+            if seen[0] != "file":
+                return self._skip(rows, "a link is in the way")
+            if seen[1] is None:  # it cannot be read whole: nothing is edited from bytes that were not read
+                return self._skip(rows, "config.yaml cannot be edited")
+            try:
+                text = _edit_config(seen[1], base, [row["_path"] for row in rows], self.found.base_doc)
+            except Exception:  # the editor could not load or write it: nothing was changed
+                return self._skip(rows, "config.yaml cannot be edited")
+            if (was.get("copy") and hashlib.sha256(base).hexdigest() == was.get("sha256")
+                    and _parse_config(text) == _parse_config(base) != None):  # noqa: E711
+                # With these rows put back no setting differs from the saved copy any more: the file is written as
+                # that copy, byte for byte (the editor alone would keep an empty line or a comment the sandbox's
+                # block came with).
+                text = base
+            if self._swap(CONFIG, seen, text, stat.S_IMODE(os.lstat(path).st_mode), hold=True):
+                for row in rows:
+                    self._done(row, "restored", True, held=f"files/{CONFIG}")
+                return
+        self._skip(rows, SAVED_MEANWHILE.format(CONFIG))
 
     @staticmethod
     def _put_back(job: dict, old: dict) -> None:
@@ -2304,26 +2411,38 @@ class _Revert:
                     self._flock(fd, False)
                 os.close(fd)
 
-    def cron_file(self, row: dict) -> None:
-        """The jobs file as a whole, put back under the lock of the jobs file."""
-        with self._jobs_locked():
-            self.file(row)
-
     def cron_jobs(self, rows: list[dict]) -> None:
-        """The jobs of *rows*, each put back in the jobs file, under the lock of the jobs file."""
+        """The jobs of *rows*, each put back in the jobs file, under the lock of the jobs file. A revert that
+        goes on without the lock still replaces the file only while it holds the bytes the edit was made from
+        (``_swap``), and makes the edit again after a save by another command, ``_SAVE_TRIES`` times at most."""
         if rows:
             with self._jobs_locked():
                 self._edit_jobs(rows)
 
     def _edit_jobs(self, rows: list[dict]) -> None:
         path = self.home.actual(JOBS)
-        parsed = _parse_jobs(self.home.entry(path, want_bytes=COPY_MAX_FILE)[1]) if self.home.plain_parents(JOBS) else None
-        if parsed is None:
-            return self._skip(rows, "cron/jobs.json cannot be edited")
-        doc, jobs = parsed
         base = _parse_jobs(_read_bytes(self.store / "base" / JOBS))
         before = {_job_id(job, n): job for n, job in enumerate(base[1])} if base else {}
-        wanted, kept, done = {row["_job"]: row for row in rows}, [], []
+        for _ in range(_SAVE_TRIES):
+            seen = self._look(JOBS)
+            parsed = _parse_jobs(seen[1]) if seen[0] == "file" else None
+            if parsed is None:
+                return self._skip(rows, "cron/jobs.json cannot be edited")
+            data, done, passed = self._jobs_edited(rows, parsed[0], parsed[1], before)
+            if self._swap(JOBS, seen, data, stat.S_IMODE(os.lstat(path).st_mode)):
+                for row, reason, left in passed:
+                    self._skip(row, reason, left=left)
+                for row, action, theirs in done:  # reported once the file is written
+                    self._done(row, action, True, job=theirs)
+                return
+        self._skip(rows, SAVED_MEANWHILE.format(JOBS))
+
+    def _jobs_edited(self, rows: list[dict], doc: Any, jobs: list, before: dict) -> tuple:
+        """The jobs file *doc* with the jobs of *rows* put back: ``(bytes, done, passed)``. The bytes are None when
+        no file is to be there (there was none at switch-on and no job is left); *done* names each row that is
+        reverted once those bytes are the file, with its action and the sandbox's job; *passed* each row that is
+        not, with the reason."""
+        wanted, kept, done, passed = {row["_job"]: row for row in rows}, [], [], []
         for index, job in enumerate(jobs):
             row, old = wanted.get(_job_id(job, index)), before.get(_job_id(job, index))
             if row is None:
@@ -2332,10 +2451,10 @@ class _Revert:
                 done.append((row, "removed", job))
             elif row["kind"] == "cron_removed":
                 kept.append(job)
-                self._skip(row, "not changed", left=False)  # the job is there again
+                passed.append((row, "not changed", False))  # the job is there again
             elif old is None:
                 kept.append(job)
-                self._skip(row, "no copy to restore")
+                passed.append((row, "no copy to restore", True))
             else:
                 theirs = dict(job)
                 self._put_back(job, old)
@@ -2348,21 +2467,17 @@ class _Revert:
                     kept.append(before[row["_job"]])
                     done.append((row, "restored", None))
                 else:
-                    self._skip(row, "no copy to restore", left=False)
+                    passed.append((row, "no copy to restore", False))
         if isinstance(doc, dict):
             doc["jobs"] = kept
-        self._go()
         if not kept and self.home.fold(JOBS) not in self.found.before:
-            os.unlink(path)  # there was no jobs file at switch-on and no job is left: no file again
-        else:
-            whole = doc if isinstance(doc, dict) else kept
-            try:
-                data = json.dumps(whole, indent=2, ensure_ascii=False).encode("utf-8")
-            except UnicodeEncodeError:  # half of a surrogate pair in some value: written escaped, as it was read
-                data = json.dumps(whole, indent=2).encode("ascii")
-            _write(path, data, stat.S_IMODE(os.lstat(path).st_mode))
-        for row, action, theirs in done:  # reported once the file is written
-            self._done(row, action, True, job=theirs)
+            return None, done, passed  # there was no jobs file at switch-on and no job is left: no file again
+        whole = doc if isinstance(doc, dict) else kept
+        try:
+            data = json.dumps(whole, indent=2, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:  # half of a surrogate pair in some value: written escaped, as it was read
+            data = json.dumps(whole, indent=2).encode("ascii")
+        return data, done, passed
 
     def _try(self, call, rows) -> None:
         """Run one step; one that fails (a file held open or read-only, a value that cannot be written back) or
@@ -2384,7 +2499,7 @@ class _Revert:
         for row in of("install_"):
             self._try(self.install, row)
         for row in of("config_file", "cron_file", "file_", "env_"):
-            self._try(self.cron_file if row["kind"] == "cron_file" else self.file, row)
+            self._try(self.shared_file if row["kind"] in ("config_file", "cron_file") else self.file, row)
         self._try(self.config_keys, of("config_added", "config_changed", "config_removed"))
         self._try(self.cron_jobs, of("cron_new", "cron_changed", "cron_removed"))
         for row in of("folder_"):

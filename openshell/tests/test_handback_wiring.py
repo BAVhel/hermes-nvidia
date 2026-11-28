@@ -376,14 +376,14 @@ def test_a_row_that_cannot_be_put_back_keeps_the_marker_until_it_can(env, monkey
     TH.edit_config(lay.home, lambda doc: doc.update(hooks_auto_accept=True))
     TH.put(lay.home / "scripts" / "planted.sh", "x\n")
     routes = _routes(env, monkeypatch, [])
-    write, config = H._write, lay.home / "config.yaml"
+    replace, config = H._replace, lay.home / "config.yaml"
 
-    def held_open(path, data, *a, **kw):
-        if os.path.basename(str(path)) == "config.yaml" and "handback" not in str(path):  # the home's own
+    def held_open(src, dst):
+        if os.path.basename(str(dst)) == "config.yaml" and "handback" not in str(dst):  # the home's own
             raise PermissionError(13, "The process cannot access the file because it is being used by another process")
-        return write(path, data, *a, **kw)
+        return replace(src, dst)
 
-    monkeypatch.setattr(H, "_write", held_open)
+    monkeypatch.setattr(H, "_replace", held_open)
     status, payload, _ = _off(routes, "revert")
     assert status == 409 and payload["code"] == "handback_incomplete" and payload["left"] == ["cfg:hooks_auto_accept"]
     assert payload["detail"] == ("Couldn't revert 1 change: hooks_auto_accept. The sandbox is stopped. Close any app "
@@ -391,7 +391,7 @@ def test_a_row_that_cannot_be_put_back_keeps_the_marker_until_it_can(env, monkey
     assert "clear" not in env["log"] and "unregistered" not in env["log"] and env["log"] == ["sandbox stopped"]
     assert routes._sup.switching_off is False and H.is_open(lay.state_dir)
     assert not (lay.home / "scripts" / "planted.sh").exists()  # the rows that could be reverted were
-    monkeypatch.setattr(H, "_write", write)  # the app that held the file is closed
+    monkeypatch.setattr(H, "_replace", replace)  # the app that held the file is closed
     status, payload, _ = _off(routes, "revert")
     assert status == 200 and payload["handback"]["reverted"] == ["cfg:hooks_auto_accept"]
     assert env["log"][-2:] == ["unregistered", "clear"] and not H.is_open(lay.state_dir)

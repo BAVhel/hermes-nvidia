@@ -340,6 +340,15 @@ On Windows a symbolic link needs a right that most accounts do not have. A link 
 made as a junction. A link to a file, or a link with a relative target, is not made: the message
 names the link and its target, and you create it yourself.
 
+### A setting saved in the instant Revert replaces `config.yaml`
+
+Revert reads `config.yaml` again right before it replaces the file, so a setting another Hermes
+command saves while Revert runs stays. A save that lands in the instant between that look and the
+replacement is lost: Hermes has no lock for `config.yaml` that both commands take.
+
+Reminders are edited under Hermes's own lock for `cron/jobs.json`. The same instant exists for them
+only when another command holds that lock for more than five seconds.
+
 ### A sandboxed agent can turn usage sharing on
 
 A sandboxed agent can edit its own profile's `config.yaml` and so turn usage sharing on.
