@@ -7,6 +7,7 @@ infrastructure are carved out of the home grant explicitly; MXC applies the most
 """
 from __future__ import annotations
 
+import errno
 import logging
 import ntpath
 import os
@@ -260,8 +261,8 @@ def shared_sign_in_dir(layout: ProfileLayout) -> Path:
 def fresh_shared_sign_in_dir(layout: ProfileLayout) -> Path:
     """Make ``shared_sign_in_dir`` and empty it, for a sandbox that starts: Hermes inside then finds no shared
     sign-in and reads as it does on a computer that is not signed in. The sandbox writes this folder (the lock
-    file, and a copy of its stand-in sign-in when it has one), so what is in it is never followed: a link is
-    taken off as a link. Raises ``OSError`` when something in it cannot be removed."""
+    file, and a copy of its stand-in sign-in when it has one), so neither the folder itself nor what is in it is
+    followed: a link is taken off as a link. Raises ``OSError`` when something in it cannot be removed."""
     return _emptied(shared_sign_in_dir(layout))
 
 
@@ -276,26 +277,76 @@ def install_state_dir(layout: ProfileLayout) -> Path:
 
 def fresh_install_state_dir(layout: ProfileLayout) -> Path:
     """Make ``install_state_dir`` and empty it, for a sandbox that starts. The sandbox writes this folder (its
-    lock), so what is in it is never followed. Raises ``OSError`` when something in it cannot be removed."""
+    lock), so neither the folder itself nor what is in it is followed. Raises ``OSError`` when something in it
+    cannot be removed."""
     return _emptied(install_state_dir(layout))
 
 
-def _emptied(folder: Path) -> Path:
-    """*folder*, made if need be and with nothing in it. A link in it is taken off as a link."""
-    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
-        folder.unlink()
-    folder.mkdir(parents=True, exist_ok=True)
-    with os.scandir(folder) as entries:
-        found = list(entries)
-    for entry in found:
-        if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
-            try:
-                shutil.rmtree(entry.path)
-            except OSError:
-                os.rmdir(entry.path)  # a folder that is a link of another kind: the link itself
+def is_plain_folder(path) -> bool:
+    """Whether *path* itself is a folder and no way into another one: not a symbolic link and, on Windows, not a
+    junction or any other reparse point. One look that follows no link; False when nothing is there or the look
+    fails."""
+    try:
+        return _is_plain(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _is_plain(st) -> bool:
+    """Whether the look *st* (``os.lstat``) shows a real directory, not a symlink, a junction or another reparse
+    point."""
+    return stat.S_ISDIR(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def plain_folder(folder: Path) -> Path:
+    """*folder* as a real folder, made if need be, for a folder the sandbox writes. What stands at *folder* is
+    never followed: a symbolic link, a junction, another reparse point or a file there is taken off itself and a
+    folder is made in its place, so the launcher neither grants nor empties what such a link names. Raises
+    ``OSError`` when that cannot be done."""
+    folder = Path(folder)
+    try:
+        st = os.lstat(folder)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not _is_plain(st):
+        if stat.S_ISDIR(st.st_mode):
+            os.rmdir(folder)  # a junction, or a folder that is a link of another kind: the link itself
         else:
-            os.unlink(entry.path)
+            os.unlink(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    if not is_plain_folder(folder):
+        raise OSError(errno.ENOTDIR, "Not a folder of its own", str(folder))
     return folder
+
+
+def _emptied(folder: Path) -> Path:
+    """*folder* as a real folder with nothing in it, made if need be. Nothing is followed: a link at *folder*
+    itself is taken off and a folder made in its place (``plain_folder``), and each entry is removed as what it
+    is, a link as a link. An entry that is gone by the time it is removed is passed over. Raises ``OSError``
+    when something cannot be removed."""
+    plain_folder(folder)
+    with os.scandir(folder) as entries:
+        found = [entry.path for entry in entries]
+    for path in found:
+        _remove(path)
+    return folder
+
+
+def _remove(path) -> None:
+    """Remove what is at *path* as what it is, from one look that follows no link: a real folder with all that
+    is in it, a junction or a folder that is a link of another kind as the link itself, anything else by its
+    name. Nothing is done for an entry that is gone."""
+    try:
+        st = os.lstat(path)
+        if _is_plain(st):
+            shutil.rmtree(path)
+        elif stat.S_ISDIR(st.st_mode):
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise
 
 
 def credential_paths(home: Path) -> list[Path]:
@@ -434,14 +485,15 @@ def _plain_folders(home: Path, parts: list[str]) -> bool:
 
 def profile_grants(layout: ProfileLayout, runtime: Runtime, folders: list[dict]) -> Grants:
     """Grants for one launch. Creates the plugin dirs so their read-only grant exists (an absent one
-    would let the sandbox create it with its own code) and the box dirs the sandbox writes, and removes the old
+    would let the sandbox create it with its own code) and the box dirs the sandbox writes, each a real folder
+    (``plain_folder``: a link that stands where one of them is, is taken off and never granted), and removes the old
     secret store copies core no longer uses (remove_legacy_secret_copies)."""
     remove_legacy_secret_copies(layout.home)
     for name in sandbox_readonly_dirs():
         (layout.home / name).mkdir(parents=True, exist_ok=True)
     box = box_dirs(layout)
     for d in box.values():
-        d.mkdir(parents=True, exist_ok=True)
+        plain_folder(d)
     grants = Grants(readonly=[*runtime.readonly_paths(), *(layout.home / n for n in sandbox_readonly_dirs())],
                     readwrite=[layout.home, *box.values()], denied=credential_paths(layout.home))
     if runtime.install_state is not None:

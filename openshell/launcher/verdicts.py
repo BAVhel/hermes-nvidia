@@ -165,8 +165,16 @@ def read_requests(directory: Optional[Path], now: Optional[float] = None) -> lis
 
     The sandbox writes this folder while the launcher reads it, so an entry can change or go between the listing
     and the look at it. One poll looks at ``MAX_ENTRIES_PER_POLL`` entries at most, each once; the rest wait for a
-    later poll, and oldest first holds among the entries looked at. Nothing the folder holds makes a poll raise."""
+    later poll, and oldest first holds among the entries looked at. Nothing the folder holds makes a poll raise.
+
+    The launcher runs as the user, so the folder is read only while it is a real folder: with a symbolic link, a
+    junction or another reparse point where the folder is, or with no folder, nothing is listed, read or removed.
+    What such a link names is not the sandbox's to hand to the launcher."""
     if directory is None:
+        return []
+    from .layout import is_plain_folder
+
+    if not is_plain_folder(directory):
         return []
     now = time.time() if now is None else now
     out = []

@@ -349,14 +349,22 @@ def config_copies(home) -> list[str]:
     """The names at the top of the profile home *home* that are a copy of ``config.yaml`` the sandbox can read:
     ``config.yaml`` with something after it, or wrapped the way an editor names its own file, without regard to
     case. The copies Hermes's own writers leave are not among them: those are hidden from the sandbox
-    (``layout.credential_paths``). Sorted; [] when the folder cannot be listed."""
+    (``layout.credential_paths``). The sandbox writes this folder: an entry that cannot be looked at (a link that
+    leads back to itself) is passed over, and the others still count. Sorted; when the listing ends early, the
+    names found until then; [] when the folder cannot be listed."""
     from hermes_cli.profiles import profile_path_is_private
 
+    names = []
     try:
         with os.scandir(home) as entries:
-            names = [entry.name for entry in entries if entry.is_file()]
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        names.append(entry.name)
+                except OSError:
+                    continue
     except OSError:
-        return []
+        pass
     return sorted(name for name in names
                   if _CONFIG_COPY.fullmatch(name.casefold()) and not profile_path_is_private((name,)))
 
