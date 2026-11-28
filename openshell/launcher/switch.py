@@ -1150,18 +1150,27 @@ def unfinished(view: dict, left: list, turning: str = "off") -> str:
             f"keep the changes (--keep) to turn {turning} without it.")
 
 
+def _cut(text) -> str:
+    """*text* as a sentence shows it: 120 characters at most."""
+    text = str(text)
+    return text if len(text) <= 120 else text[:117] + "..."
+
+
 def link_again(items: list) -> str:
     """What a revert says about the links the profile had at switch-on that it could not make again: each with
     its target, three at most and each text cut at 120 characters, so the user can make them."""
-    def cut(text) -> str:
-        text = str(text)
-        return text if len(text) <= 120 else text[:117] + "..."
-
-    shown = [f"{cut(item.get('path'))} -> {cut(item.get('target'))}" for item in items[:3]]
+    shown = [f"{_cut(item.get('path'))} -> {_cut(item.get('target'))}" for item in items[:3]]
     listed = ", ".join(shown) + (f" and {len(items) - 3} more" if len(items) > 3 else "")
     one = len(items) == 1
     return (f"Couldn't put back {'1 link' if one else f'{len(items)} links'}: {listed}. "
             f"Create {'it' if one else 'them'} again.")
+
+
+def not_put_back(rels: list) -> str:
+    """What a revert says about the files the profile had at switch-on in the place of a link it removed, of
+    which no copy was kept: three names at most, each cut as ``link_again`` cuts."""
+    listed = ", ".join(_cut(rel) for rel in rels[:3]) + (f" and {len(rels) - 3} more" if len(rels) > 3 else "")
+    return f"Couldn't put back {'1 file' if len(rels) == 1 else f'{len(rels)} files'} (no copy was kept): {listed}."
 
 
 def install_again(rels: list) -> str:
@@ -1380,6 +1389,11 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
     if relink:
         # Links the profile had that the revert could not make again: the sandbox's version is out, and named.
         result.update(relink=relink, problem=" ".join(filter(None, [result.get("problem"), link_again(relink)])))
+    missing = list(outcome.get("missing") or [])
+    if missing:
+        # Files the profile had where the sandbox put a link out of the profile: the link is out, and they are named.
+        result.update(missing=missing,
+                      problem=" ".join(filter(None, [result.get("problem"), not_put_back(missing)])))
     if outcome["left"]:
         if answer != "keep":
             # A revert that was told to stop left rows for another cause than a file in use, and says so.

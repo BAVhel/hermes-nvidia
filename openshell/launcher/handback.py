@@ -387,6 +387,20 @@ def _link_as_recorded(path: str, was: dict) -> None:
         _make_link(path, target, junction=True)
 
 
+def _recorded(found: "_Diff", rel: str) -> list:
+    """``(path, entry)`` for what the record of switch-on has at *rel* and below it, in the order of the paths.
+    The record's paths are sorted once for each look at a home, so this costs in step with what it finds."""
+    from bisect import bisect_left
+
+    try:
+        paths = found.sorted_paths
+    except AttributeError:
+        paths = found.sorted_paths = sorted(found.before)
+    key = found.home.fold(rel)
+    below = paths[bisect_left(paths, key + "/"):bisect_left(paths, key + "0")]  # "0" is the character after "/"
+    return [found.before[path] for path in ([key] if key in found.before else []) + below]
+
+
 class _Home:
     """A profile home: names as Hermes writes them -> what is on disk (without case where the file system
     ignores it), and the look at one entry."""
@@ -1598,8 +1612,11 @@ class _Diff:
         rel, known = rel or now_rel, was if was is not _ABSENT else now
         same_link = was["type"] == "link" and was.get("link") == now.get("link")
         if now["type"] == "link" and now.get("outside") and not same_link:
+            # A revert takes the link out and puts back what the record has in its place. A file there of which
+            # no copy was kept does not come back, and the row says so before it is answered.
+            copies = all(entry.get("copy") for _, entry in _recorded(self, rel) if entry["type"] == "file")
             self.rows.append(_row(f"link:{rel}", "link_outside", "Link", rel, "points outside the profile",
-                                  state=now.get("link"), rel=rel, target=now.get("link")))
+                                  can_restore=copies, state=now.get("link"), rel=rel, target=now.get("link")))
             return
         store = bool(was.get("store") or now.get("store"))
         if rel in (CONFIG, JOBS) or not known.get("tier"):
@@ -1746,7 +1763,8 @@ class _Revert:
         self.left: list[str] = []
         self.unreverted: list[str] = []  # the profile's own files left as the sandbox changed them: no copy
         self.reinstall: list[str] = []   # installs the profile had at switch-on that were moved out
-        self.relink: list[dict] = []     # links the profile had at switch-on that could not be made again
+        self.relink: dict[str, str] = {}  # links the profile had at switch-on that could not be made again
+        self.missing: list[str] = []     # files the profile had in the place of a link, with no copy to put back
 
     def _held(self) -> Path:
         if self.dir is None:
@@ -1969,7 +1987,7 @@ class _Revert:
                     os.mkdir(folder)
             _link_as_recorded(self.home.actual(rel), was)
         except (OSError, NotImplementedError, ValueError):
-            self.relink.append({"path": rel, "target": was.get("link") or ""})
+            self.relink[rel] = was.get("link") or ""  # named once, whichever rows ask for it
             return False
         return True
 
@@ -2004,6 +2022,30 @@ class _Revert:
                 return _same(was, current)
         return False
 
+    def _back(self, rel: str, entry: dict) -> bool:
+        """Put back what the record has at *rel*, a path at or below a link that was taken out, and say whether
+        it is there afterwards: a file is written from its copy, a folder is made, a link is made again. A file
+        of which no copy was kept is back only when it is still there as recorded. Nothing is written below a
+        link."""
+        if not self.home.plain_parents(rel):
+            return False
+        if entry["type"] == "file" and entry.get("copy"):
+            return self._restore(rel)
+        current = self.home.entry(self.home.actual(rel), read=False)[0]
+        if current is not None:
+            return _same(entry, current)
+        if entry["type"] == "link":
+            return self._relink(rel, entry)
+        if entry["type"] != "dir":
+            return False
+        self._go()
+        parts = rel.split("/")
+        for n in range(1, len(parts) + 1):
+            folder = self.home.actual("/".join(parts[:n]))
+            if _kind_at(folder) == "absent":
+                os.mkdir(folder)
+        return True
+
     def link(self, row: dict) -> None:
         rel = row["_rel"]
         if not self.home.plain_parents(rel):
@@ -2013,11 +2055,15 @@ class _Revert:
             return self._link_back(row, rel, was)
         if _kind_at(self.home.actual(rel)) == "link":
             self._hold(rel)
-        prefix = self.home.fold(rel)
-        for key, (base_rel, entry) in sorted(self.found.before.items()):
-            if entry.get("copy") and (key == prefix or key.startswith(prefix + "/")):
-                self._restore(base_rel)  # what the link stood in for comes back with it
-        self._done(row, "removed", True, link=row["_target"])
+        # What the link stood in for comes back with it. The row says restored only when everything the record
+        # has at the path and below it is back; ``missing`` names each file that is not.
+        back = True
+        for base_rel, entry in _recorded(self.found, rel):
+            if not self._back(base_rel, entry):
+                back = False
+                if entry["type"] == "file":
+                    self.missing.append(base_rel)
+        self._done(row, "removed", back, link=row["_target"])
 
     def file(self, row: dict) -> None:
         """A whole file: a script, a hook, a program an entry names, config.yaml or the jobs file when it cannot
@@ -2229,7 +2275,8 @@ class _Revert:
             call(rows)
         except Exception as exc:
             rest = [row for row in (rows if isinstance(rows, list) else [rows]) if row["id"] not in self.results]
-            self._skip(rest, NOT_REACHED if isinstance(exc, _Stopped)
+            # A file or a folder that could not be copied whole to the held folder says so in its own words.
+            self._skip(rest, NOT_REACHED if isinstance(exc, _Stopped) else exc.reason if isinstance(exc, _NotHeld)
                        else f"could not be changed ({exc.__class__.__name__})")
 
     def run(self, rows: list[dict]) -> dict:
@@ -2255,7 +2302,9 @@ class _Revert:
         return {"open": True, "reverted": reverted, "skipped": self.skipped, "left": sorted(self.left),
                 **({"unreverted": sorted(self.unreverted)} if self.unreverted else {}),
                 **({"reinstall": sorted(self.reinstall)} if self.reinstall else {}),
-                **({"relink": self.relink} if self.relink else {}),
+                **({"relink": [{"path": path, "target": target} for path, target in self.relink.items()]}
+                   if self.relink else {}),
+                **({"missing": sorted(self.missing)} if self.missing else {}),
                 "held": str(self.dir) if self.dir is not None else None, "results": [self.results[i] for i in reverted]}
 
 
@@ -2275,6 +2324,9 @@ def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = 
     A link the profile had at switch-on is made again with its recorded target, whatever the session left in its
     place. ``relink`` (only when there are any) names the links that could not be made, each ``{"path",
     "target"}``: what the sandbox put there is out of the profile, and the user makes the link.
+    A link that leads out of the home is removed, and what the record has in its place comes back: the files a
+    copy was kept of, the folders, the links. ``missing`` (only when there are any) names the files there that
+    are not back because no copy was kept; the row of such a link is reverted with ``restored`` false.
     Once *stop* is set nothing more is changed in the home: the rows not reached are skipped and in ``left``."""
     found = _Diff(home, state_dir)
     if not found.open:
