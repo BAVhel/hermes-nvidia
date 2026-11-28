@@ -1764,7 +1764,7 @@ class _Revert:
         self.unreverted: list[str] = []  # the profile's own files left as the sandbox changed them: no copy
         self.reinstall: list[str] = []   # installs the profile had at switch-on that were moved out
         self.relink: dict[str, str] = {}  # links the profile had at switch-on that could not be made again
-        self.missing: list[str] = []     # files the profile had in the place of a link, with no copy to put back
+        self.missing: set[str] = set()   # files the profile had that are not back: no copy of them was kept
 
     def _held(self) -> Path:
         if self.dir is None:
@@ -2062,7 +2062,7 @@ class _Revert:
             if not self._back(base_rel, entry):
                 back = False
                 if entry["type"] == "file":
-                    self.missing.append(base_rel)
+                    self.missing.add(base_rel)
         self._done(row, "removed", back, link=row["_target"])
 
     def file(self, row: dict) -> None:
@@ -2080,6 +2080,8 @@ class _Revert:
             return self._link_back(row, rel, was)
         env = row["kind"].startswith("env_")
         if not env and was is not _ABSENT and not was.get("copy") and (row["tier"] == 2 or row["kind"] == "file_removed"):
+            if row["kind"] == "file_removed":
+                self.missing.add(rel)  # the file is gone and nothing brings it back: the answer names it
             return self._skip(row, "no copy to restore", left=row["kind"] != "file_removed")
         if not env and was is not _ABSENT and not was.get("copy") and NO_COPY_REVERT == "leave":
             # The profile's own file, changed, and no copy to put back: taking the sandbox's version out would
@@ -2101,6 +2103,8 @@ class _Revert:
             self._prune(rel)
         if not (held or link or put_back):
             # Nothing of the sandbox's was there to take out and nothing could be put back: nothing was done.
+            if not env and was is not _ABSENT and current is None:
+                self.missing.add(rel)  # the file is gone and its copy is not the one recorded: it is named too
             return self._skip(row, "not changed" if was is _ABSENT else "no copy to restore", left=False)
         self._done(row, "restored" if put_back else "held", put_back or was is _ABSENT, held=held, link=link)
 
@@ -2127,7 +2131,9 @@ class _Revert:
         """A folder with more files than one listing takes. Every file and folder in it that the record does not
         have is moved out (a look by name: it needs no limit), and every file a copy was kept of that is gone or
         changed comes back. When the listing was already cut short at switch-on, new files cannot be told from the
-        profile's own: only the copies come back, and the answer names the folder as left."""
+        profile's own: only the copies come back, and the answer names the folder as left. The row says restored
+        only when every file the record has in the folder is there afterwards as recorded; ``missing`` names
+        each one that is not."""
         root = row["_rel"]
         if not self.home.plain_parents(root) or _kind_at(self.home.actual(root)) == "link":
             return self._skip(row, "a link is in the way")
@@ -2142,18 +2148,24 @@ class _Revert:
                     moved = True
                 elif _kind(st) == "dir" and root not in LISTED_TREES:  # an install is one entry: not looked into
                     stack.append((os.path.join(folder, name), child))
-        prefix = self.home.fold(root) + "/"
+        prefix, back = self.home.fold(root) + "/", True
         for key, (base_rel, entry) in sorted(self.found.before.items()):
-            if key.startswith(prefix) and entry.get("copy"):
-                current = self.home.entry(self.home.actual(base_rel))[0]
-                if current is None or not _same(entry, current):
+            if key.startswith(prefix) and entry["type"] == "file":
+                # A file a copy was kept of is read and compared; one without a copy is looked at (size, time).
+                copy = bool(entry.get("copy"))
+                current = self.home.entry(self.home.actual(base_rel), read=copy)[0]
+                if current is not None and _same(entry, current):
+                    continue
+                if copy:
                     self._hold(base_rel)
-                    self._restore(base_rel)
+                if not (copy and self._restore(base_rel)):
+                    back = False
+                    self.missing.add(base_rel)  # no copy was kept of it, or the copy is not the one recorded
         if not whole:
             self.unreverted.append(row["id"])
             return self._skip(row, "more files at switch-on than one listing takes: new files are not told apart",
                               left=False)
-        self._done(row, "restored", True, held=f"files/{root}" if moved else None)
+        self._done(row, "restored" if back else "held", back, held=f"files/{root}" if moved else None)
 
     def config_keys(self, rows: list[dict]) -> None:
         path = self.home.actual(CONFIG)
@@ -2325,8 +2337,10 @@ def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = 
     place. ``relink`` (only when there are any) names the links that could not be made, each ``{"path",
     "target"}``: what the sandbox put there is out of the profile, and the user makes the link.
     A link that leads out of the home is removed, and what the record has in its place comes back: the files a
-    copy was kept of, the folders, the links. ``missing`` (only when there are any) names the files there that
-    are not back because no copy was kept; the row of such a link is reverted with ``restored`` false.
+    copy was kept of, the folders, the links. ``missing`` (only when there are any) names the files of the record
+    that are not back because no copy was kept: below such a link, in a folder with more files than one listing
+    takes (the row of either is reverted with ``restored`` false), and a file the sandbox removed (its row is
+    skipped and not left).
     Once *stop* is set nothing more is changed in the home: the rows not reached are skipped and in ``left``."""
     found = _Diff(home, state_dir)
     if not found.open:

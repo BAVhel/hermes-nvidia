@@ -62,8 +62,8 @@ def test_a_link_in_the_place_of_a_file_without_a_copy_names_the_file(box, monkey
     assert done["results"] == [{"id": ROW, "action": "removed", "restored": False}]  # the file is not back
     assert done["missing"] == ["scripts/large.sh"] and SW.not_put_back(done["missing"]) == ONE
     assert not os.path.lexists(large) and (outside / "target.txt").read_bytes() == b"outside\n"
-    again = H.revert(home, state, "all")
-    assert again["reverted"] == [] and again["left"] == [] and "missing" not in again
+    again = H.revert(home, state, "all")  # the file is a removed file without a copy: nothing to do, named again
+    assert again["reverted"] == [] and again["left"] == [] and again["missing"] == ["scripts/large.sh"]
 
 
 def test_a_link_in_the_place_of_a_file_that_has_a_copy_brings_the_file_back(box, monkeypatch):  # noqa: F811

@@ -1599,11 +1599,13 @@ function HandbackCard({ status, view, providers }) {
   const tip = blocked || (turnRunning ? T.restartBusyTip : null)
   const incomplete = Array.isArray(view.incomplete) ? view.incomplete : []
 
+  // The tip is chosen for the row: a link that leads out of the profile is always taken out, whatever the
+  // launcher does with the other rows that have no copy.
   const badge = row =>
     row.fixed
       ? h(Badge, { variant: 'muted' }, T.handbackFixed)
       : row.can_restore === false
-        ? h(Tip, { label: T.handbackNoCopyTip[view.no_copy] || T.handbackNoCopyTip.hold }, h(Badge, { variant: 'warn' }, T.handbackNoCopy))
+        ? h(Tip, { label: T.handbackNoCopyTip[row.kind === 'link_outside' ? 'hold' : view.no_copy] || T.handbackNoCopyTip.hold }, h(Badge, { variant: 'warn' }, T.handbackNoCopy))
         : null
 
   // Only what can happen is offered: rows that are always reverted take no answer, so a list of nothing else

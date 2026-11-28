@@ -155,6 +155,8 @@ The launcher records the folder as it is.
   8 MB a file and 128 MB in all.
 - A larger file that the sandbox changed is listed as "No copy kept".
   Revert leaves it as the sandbox changed it and names it. Look at such a file before it runs.
+- A larger file that the sandbox removed is listed the same way.
+  Revert cannot put it back and names it.
 - A link that leads out of the profile is listed as "No copy kept" when it stands in the place
   of a file without a copy. Revert removes the link and names the file, which is not put back.
 - A watched folder with more than 50,000 files is one row, "too many files to compare".

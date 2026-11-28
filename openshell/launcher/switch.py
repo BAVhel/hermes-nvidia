@@ -1167,8 +1167,8 @@ def link_again(items: list) -> str:
 
 
 def not_put_back(rels: list) -> str:
-    """What a revert says about the files the profile had at switch-on in the place of a link it removed, of
-    which no copy was kept: three names at most, each cut as ``link_again`` cuts."""
+    """What a revert says about the files the profile had at switch-on that are not back because no copy was
+    kept (``missing`` in the revert's answer): three names at most, each cut as ``link_again`` cuts."""
     listed = ", ".join(_cut(rel) for rel in rels[:3]) + (f" and {len(rels) - 3} more" if len(rels) > 3 else "")
     return f"Couldn't put back {'1 file' if len(rels) == 1 else f'{len(rels)} files'} (no copy was kept): {listed}."
 
@@ -1391,7 +1391,7 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
         result.update(relink=relink, problem=" ".join(filter(None, [result.get("problem"), link_again(relink)])))
     missing = list(outcome.get("missing") or [])
     if missing:
-        # Files the profile had where the sandbox put a link out of the profile: the link is out, and they are named.
+        # Files the profile had that the sandbox removed or replaced and that no copy brings back: they are named.
         result.update(missing=missing,
                       problem=" ".join(filter(None, [result.get("problem"), not_put_back(missing)])))
     if outcome["left"]:
