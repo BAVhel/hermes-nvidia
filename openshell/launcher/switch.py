@@ -134,8 +134,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import handback, pins
-from .login_service import (LoginService, ServiceError, define, launcher_log, launcher_state_alive, manager_for,
-                            process_start_ticks, remove_definition, switched_on, write_definition)
+from .login_service import (LauncherLock, LoginService, ServiceError, define, launcher_log, launcher_state_alive,
+                            manager_for, process_start_ticks, remove_definition, switched_on, write_definition)
 
 log = logging.getLogger("openshell.switch")
 
@@ -143,6 +143,11 @@ PLUGIN_ID = "openshell"
 READY_TIMEOUT = 240.0
 # How long a switch-on waits for a launcher that is ending after a switch-off (its linger plus its own exit).
 ENDING_WAIT = 30.0
+# How long a switch-off from a terminal waits for the launcher it stopped to be gone, and how often it looks. A
+# service manager can end a process a moment after it was told to (Task Scheduler does), and a launcher that is
+# still alive when the profile's marker is cleared marks the profile again (``end_cut_off``).
+LAUNCHER_GONE_WAIT = 30.0
+LAUNCHER_GONE_POLL = 0.1
 # One hand-back step (making the list, the revert) may take this long; past it the switch goes on without the
 # step and says so. A profile folder that cannot be read through must not hold the switch.
 HANDBACK_TIMEOUT = 120.0
@@ -799,7 +804,7 @@ def cut_off(layout, alive: Optional[Callable[[Optional[dict]], bool]] = None) ->
 
 
 def end_cut_off(layout, end_sandbox: Callable[[], object], *, runtime=None,
-                manager: Optional[Callable] = None) -> Optional[str]:
+                manager: Optional[Callable] = None, lock: Optional[LauncherLock] = None) -> Optional[str]:
     """What the launcher does about ``cut_off``, in the order of a switch-off. The profile is marked first, so
     Hermes on this computer stops running it at once. *end_sandbox* then ends the sandbox and answers whether it
     is gone. The pins are released, the launcher's service is removed (never stopped: this runs inside it, and a
@@ -816,24 +821,37 @@ def end_cut_off(layout, end_sandbox: Callable[[], object], *, runtime=None,
       changes and asks (``previous_session``), and so does ``hermes sandbox off``. The answer is ``"review"``.
 
     None when the sandbox could not be ended: the profile stays marked and the service registered, as after a
-    switch-off that failed, and ``hermes sandbox off`` finishes the job."""
-    unfinished = start_recorded(layout)
+    switch-off that failed, and ``hermes sandbox off`` finishes the job.
+
+    A launcher marks only while it holds its lock (``LauncherLock``). *lock* is the one the caller holds for its
+    whole life; a launcher that is only starting has none yet, so one is taken here and given back when this
+    returns. A lock that another process holds is a switch-off from a terminal that is ending this sandbox itself
+    (``turn_off_here``), or another launcher of the profile: nothing is marked, ended or removed here, and the
+    answer is ``"left"``. A lock that cannot be taken for another reason holds nothing up."""
+    own = LauncherLock(layout) if lock is None else None
+    if (own or lock).take() is False:
+        return "left"
     try:
-        mark(layout)
-        host_drop(layout)
-    except Exception as exc:
-        log.warning("profile %s could not be marked before its sandbox is ended: %s", layout.name, _why(exc))
-    try:
-        gone = bool(end_sandbox())
-    except Exception as exc:
-        log.warning("the sandbox of profile %s could not be ended: %s", layout.name, _why(exc))
-        gone = False
-    if not gone:
-        return None
-    _each(lambda: pins.release(layout), *([lambda: _hand_back_undone(layout)] if unfinished else []),
-          lambda: _forget_start(layout), lambda: unregister(layout, runtime, manager or manager_for),
-          lambda: clear_marker(layout), lambda: host_serve(layout))
-    return "undone" if unfinished else "review"
+        unfinished = start_recorded(layout)
+        try:
+            mark(layout)
+            host_drop(layout)
+        except Exception as exc:
+            log.warning("profile %s could not be marked before its sandbox is ended: %s", layout.name, _why(exc))
+        try:
+            gone = bool(end_sandbox())
+        except Exception as exc:
+            log.warning("the sandbox of profile %s could not be ended: %s", layout.name, _why(exc))
+            gone = False
+        if not gone:
+            return None
+        _each(lambda: pins.release(layout), *([lambda: _hand_back_undone(layout)] if unfinished else []),
+              lambda: _forget_start(layout), lambda: unregister(layout, runtime, manager or manager_for),
+              lambda: clear_marker(layout), lambda: host_serve(layout))
+        return "undone" if unfinished else "review"
+    finally:
+        if own is not None:
+            own.release()
 
 
 class _Job:
@@ -998,7 +1016,16 @@ def turn_off_here(layout, *, handback_answer: Optional[str] = None, runtime=None
     service removed, the home handed back and the marker cleared. A sandbox that cannot be confirmed gone
     raises ``SwitchError``: the profile is still marked, and its home is as it was. *handback_answer* is
     ``"revert"``, ``"keep"`` or None; with changes that need an answer and none given, ``HandbackNeeded`` is
-    raised and nothing was changed."""
+    raised and nothing was changed.
+
+    The marker is never cleared while a launcher of the profile is alive: that launcher would find its profile
+    unmarked, mark it again to end its sandbox (``end_cut_off``), and leave it marked when the service manager
+    ends it before it is done. So after each stop the launcher is waited for (``_launcher_gone``), and one that
+    does not go raises ``SwitchError`` like a sandbox that does not: marked, and the home as it was. A launcher
+    proves that it is alive by the lock it holds (``LauncherLock``), which this command takes once the launcher
+    has gone and keeps until it returns, so that no launcher marks the profile meanwhile. For a launcher of a
+    build that takes no lock the service manager's word is waited for instead, and the marker is looked at once
+    more after one look of such a launcher. The answer is ``"state": "off"`` only with the profile unmarked."""
     state = running_launcher(layout)
     if state is not None:
         try:
@@ -1031,27 +1058,48 @@ def turn_off_here(layout, *, handback_answer: Optional[str] = None, runtime=None
 
         runtime = current_runtime()
     service = manager(define(layout, runtime))
-    # The service stops first: a launcher that still runs cannot start the sandbox again. Its definition stays
-    # until the sandbox is gone, so a profile whose sandbox is not known to be gone reads as switched on.
-    service.stop()
-    _leftover_gone(layout)  # raises while the gateway still has the sandbox: the marker and the home stay
-    remove_definition(layout)
-    # A service manager can start the launcher again after a stop. One that started while the definition was
-    # still there found the profile switched on and started its sandbox again. A launcher that starts from here
-    # on finds no definition and starts nothing. So the service is stopped once more when it runs, and the
-    # gateway is asked once more, before the home is handed back.
-    if service.state() == "running":
-        service.stop()
-    _leftover_gone(layout)
-    service.uninstall()
-    # Before the marker goes: the host never reads an env file the sandbox left, nor runs what it changed.
-    done = hand_back(layout, view, handback_answer, record_keep=True)
-    if done["blocked"]:
-        raise SwitchError(done["blocked"], 409)  # the marker stays
-    cleared = clear_marker(layout)
-    if cleared:
-        host_serve(layout)
-    return {"stopped": "service", "marker_cleared": cleared, "state": "off", "handback": done["result"]}
+    lock = LauncherLock(layout)
+    try:
+        # Asked before the stop: a lock that is free says that a launcher which runs is one that takes none.
+        unlocked = lock.take() is not False
+        # The service stops first: a launcher that still runs cannot start the sandbox again. Its definition stays
+        # until the sandbox is gone, so a profile whose sandbox is not known to be gone reads as switched on.
+        ending = service.stop()
+        # Raises while a launcher is alive: the marker and the home stay. One that holds no lock is waited for
+        # on the service manager's word, which is asked only when the manager was told to end a running service.
+        _launcher_gone(layout, lock, sleep, service if ending and unlocked else None)
+        _leftover_gone(layout)  # raises while the gateway still has the sandbox: the marker and the home stay
+        remove_definition(layout)
+        # A service manager can start the launcher again after a stop. One that started while the definition was
+        # still there found the profile switched on and started its sandbox again. A launcher that starts from
+        # here on finds no definition and starts nothing. So the service is stopped once more when it runs, and
+        # waited for, and the gateway is asked once more, before the home is handed back.
+        if service.state() == "running":
+            ending = service.stop() or ending
+            _launcher_gone(layout, lock, sleep, service)
+        _leftover_gone(layout)
+        service.uninstall()
+        # Before the marker goes: the host never reads an env file the sandbox left, nor runs what it changed.
+        done = hand_back(layout, view, handback_answer, record_keep=True)
+        if done["blocked"]:
+            raise SwitchError(done["blocked"], 409)  # the marker stays
+        cleared = clear_marker(layout)
+        if ending and unlocked:
+            # The launcher that was stopped holds no lock, so only the service manager said that it has gone.
+            # One that was still alive has found its profile unmarked by its next look and marked it again.
+            from .supervisor import WATCH_INTERVAL
+
+            sleep(2 * WATCH_INTERVAL)
+        # The last look. No launcher is alive, so a marker that is there is a dead launcher's.
+        if is_marked(layout):
+            cleared = clear_marker(layout) or cleared
+        if is_marked(layout):
+            raise SwitchError(still_marked(layout), 409)
+        if cleared:
+            host_serve(layout)
+        return {"stopped": "service", "marker_cleared": cleared, "state": "off", "handback": done["result"]}
+    finally:
+        lock.release()
 
 
 def not_stopped(layout=None, why: str = "") -> str:
@@ -1062,6 +1110,34 @@ def not_stopped(layout=None, why: str = "") -> str:
         return said
     profile = "" if layout.name == "default" else f" -p {layout.name}"
     return f"{said} Run `hermes{profile} sandbox off` again."
+
+
+def still_marked(layout) -> str:
+    """What a switch-off from a terminal says when the sandbox is off and the profile's marker could not be
+    cleared: the command that tries again."""
+    profile = "" if layout.name == "default" else f" -p {layout.name}"
+    return f"The sandbox is off, but the profile stays marked. Run `hermes{profile} sandbox off` again."
+
+
+def _launcher_gone(layout, lock: LauncherLock, sleep: Callable[[float], None],
+                   service: Optional[LoginService] = None) -> None:
+    """A switch-off without its launcher, after the service was stopped: return once no launcher of this profile
+    is alive, and raise ``SwitchError`` when one still is after ``LAUNCHER_GONE_WAIT`` seconds. The caller then
+    leaves the profile marked and its home as it was.
+
+    Three things say that a launcher is alive, and none of them needs the launcher's state file to be right:
+    *lock* cannot be taken (a launcher holds its lock until its process ends, and *lock* stays with the caller
+    once it is taken); the state file names a process that runs; with *service*, the service manager says that
+    the service runs. Nothing is waited for when none of them says so."""
+    deadline = time.monotonic() + LAUNCHER_GONE_WAIT
+    for _ in range(int(LAUNCHER_GONE_WAIT / LAUNCHER_GONE_POLL) + 1):
+        if (lock.take() is not False and running_launcher(layout) is None
+                and (service is None or service.state() != "running")):
+            return
+        if time.monotonic() >= deadline:
+            break
+        sleep(LAUNCHER_GONE_POLL)
+    raise SwitchError(not_stopped(layout, "its launcher is still running"), 502)
 
 
 def _leftover_gone(layout) -> bool:

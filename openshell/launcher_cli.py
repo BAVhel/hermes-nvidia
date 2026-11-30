@@ -256,6 +256,7 @@ _ENDED = {
     "review": "hermes sandbox: the sandbox of profile '{name}' is off. The next switch-on lists what it changed.\n",
     None: ("hermes sandbox: the sandbox of profile '{name}' could not be ended; the profile stays marked. "
            "Run `hermes{profile} sandbox off`.\n"),
+    "left": "hermes sandbox: another command is switching profile '{name}' off; nothing was changed here.\n",
 }
 
 
@@ -295,19 +296,22 @@ async def _end_when_cut_off(layout, sup, request_stop) -> None:
     marked and no switch-on is under way. The switch-on that reached its mark could not remove it (another
     program held the file), and ``end_cut_off`` takes a record for a switch-on that never finished: left in
     place, it would have the home put back without a list if the marker were lost later. The record of a
-    switch-on that is under way is that switch-on's own and is never touched."""
+    switch-on that is under way is that switch-on's own and is never touched.
+
+    From its first look until its process ends the launcher holds its lock (``login_service.LauncherLock``,
+    kept on the supervisor and never given back): a switch-off from a terminal waits for that lock before it
+    clears the marker, so it never clears it under a launcher that is still alive. While another process holds
+    the lock (a switch-off from a terminal that took it before this launcher did) the launcher ends nothing and
+    goes on looking."""
     import asyncio
 
     from .launcher import supervisor
+    from .launcher.login_service import LauncherLock
     from .launcher.switch import cut_off, end_cut_off, forget_finished_start
 
     loop = asyncio.get_running_loop()
-    while sup.switching_off or not cut_off(layout):
-        if not sup.switching_off:
-            forget_finished_start(layout)
-        await asyncio.sleep(supervisor.WATCH_INTERVAL)
-    print(f"hermes sandbox: {_why_cut_off(layout)}; ending its sandbox.", file=sys.stderr, flush=True)
-    sup.switching_off = True  # the status says so: a switch-on that comes meanwhile waits for this launcher to end
+    lock = sup.launcher_lock = LauncherLock(layout)
+    lock.take()
 
     def end_sandbox() -> bool:
         sup.abandon_start = True
@@ -315,8 +319,20 @@ async def _end_when_cut_off(layout, sup, request_stop) -> None:
         gone = getattr(sup.driver, "sandbox_gone", None)
         return bool(gone()) if callable(gone) else True
 
-    done = await asyncio.to_thread(end_cut_off, layout, end_sandbox, runtime=sup.runtime)
-    print(_ENDED[done].format(name=layout.name, profile=_profile_flag(layout)), end="", file=sys.stderr, flush=True)
+    while True:
+        while sup.switching_off or lock.take() is False or not cut_off(layout):
+            if not sup.switching_off:
+                forget_finished_start(layout)
+            await asyncio.sleep(supervisor.WATCH_INTERVAL)
+        print(f"hermes sandbox: {_why_cut_off(layout)}; ending its sandbox.", file=sys.stderr, flush=True)
+        # The status says so: a switch-on that comes meanwhile waits for this launcher to end.
+        sup.switching_off = True
+        done = await asyncio.to_thread(end_cut_off, layout, end_sandbox, runtime=sup.runtime, lock=lock)
+        said = _ENDED[done].format(name=layout.name, profile=_profile_flag(layout))
+        print(said, end="", file=sys.stderr, flush=True)
+        if done != "left":
+            break
+        sup.switching_off = False  # another process took the lock first: nothing was ended here
     if done is None:
         sup.switching_off = sup.abandon_start = False
         return

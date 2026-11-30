@@ -62,9 +62,13 @@ might. A failure before the marker is cleared leaves the profile marked. A sandb
 did not delete is such a failure.
 `hermes -p <profile> sandbox off` finishes the job from a terminal.
 
-When no launcher answers, that command stops the login service and asks the gateway to delete
-the profile's sandbox. It clears the marker only after that sandbox is gone from the gateway.
+When no launcher answers, that command stops the login service, waits until the launcher has
+ended and asks the gateway to delete the profile's sandbox. It clears the marker only after both.
 Another profile's sandbox on the same gateway keeps running.
+
+A launcher holds a lock on `openshell/<profile>/launcher.lock` for as long as its process runs.
+The command takes that lock to know that the launcher has ended, so it does not need the
+launcher's state file.
 
 ## The launcher's proxy
 

@@ -19,6 +19,7 @@ the sandbox back on its own.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ SERVICE_DIRNAME = "service"
 SERVICE_FILE = "service.json"
 BOOTSTRAP_FILE = "bootstrap.py"
 LAUNCHER_LOG = "launcher.log"
+LAUNCHER_LOCK = "launcher.lock"
 # Carried from the process that turns the switch on into the service's environment. Nothing else:
 # a scheduled task starts with the login environment, not the desktop's or the gateway's.
 _CARRIED_ENV = ("HERMES_RUNTIME_DIR", "HERMES_SHARED_AUTH_DIR", "HERMES_DISABLE_LAZY_INSTALLS",
@@ -171,6 +173,74 @@ def launcher_state_alive(state: Optional[dict]) -> bool:
         return False
 
 
+class LauncherLock:
+    """The lock a profile's launcher holds for as long as its process runs: ``launcher.lock`` in the launcher's
+    host-only state folder, locked as Hermes locks its own files (an exclusive ``flock`` where the system has
+    one, a lock on the first byte on Windows). The system gives a lock back when the process that holds it ends,
+    however it ends, and a program the launcher starts never holds it. So a lock that can be taken proves that
+    no launcher that holds one is alive, also when the launcher's state file is gone. That is how a switch-off
+    from a terminal knows that the launcher it stopped has gone before it clears the profile's marker
+    (``switch.turn_off_here``), and a launcher marks its profile only while it holds the lock
+    (``switch.end_cut_off``).
+
+    The file holds nothing and is never removed. It is not among the sandbox's folders."""
+
+    # What a try for the lock raises while another holder has it.
+    _HELD = (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+
+    def __init__(self, layout):
+        self.path = layout.state_dir / LAUNCHER_LOCK
+        self._fd: Optional[int] = None
+
+    @property
+    def held(self) -> bool:
+        """Whether this object holds the lock."""
+        return self._fd is not None
+
+    def take(self) -> Optional[bool]:
+        """One try, without waiting. True: this object holds the lock, from this call or an earlier one. False:
+        another holder has it. None: nothing can be said, because the state folder is not there or the file
+        cannot be opened or locked for another reason. A launcher that cannot lock runs without a lock."""
+        if self._fd is not None:
+            return True
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError:
+            return None
+        try:
+            self._lock(fd, True)
+        except (ImportError, OSError) as exc:
+            os.close(fd)
+            return False if getattr(exc, "errno", None) in self._HELD else None
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        """Give the lock back. A launcher never does: its lock goes when its process ends."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            self._lock(fd, False)
+        except (ImportError, OSError):
+            pass
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _lock(fd: int, on: bool) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK if on else msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, (fcntl.LOCK_EX | fcntl.LOCK_NB) if on else fcntl.LOCK_UN)
+
+
 def background_python(python: Path) -> Path:
     """The interpreter a login service runs: ``pythonw.exe`` beside ``python.exe`` on Windows (no
     console window at login), else the interpreter itself."""
@@ -271,7 +341,9 @@ class LoginService:
     def start(self) -> None:
         raise NotImplementedError
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Have the service manager end the service's process. True when the manager was told to end a service
+        that was running and ends it in its own time: the process can then outlive this call."""
         raise NotImplementedError
 
     def uninstall(self) -> None:
@@ -314,9 +386,11 @@ def windows_user_id() -> str:
 
 class WindowsTask(LoginService):
     """A Task Scheduler task: logon trigger for this user, interactive token, least privilege, no time
-    limit, restarted on failure. ``schtasks /End`` kills the task's whole process tree at once (the
+    limit, restarted on failure. ``schtasks /End`` has Task Scheduler end the task's whole process tree (the
     launcher's Job Object then ends the sandbox), so callers ask the launcher to stop first and keep
-    ``/End`` as the fallback. ``schtasks /Delete`` leaves a running instance alone, which lets the
+    ``/End`` as the fallback. The command returns once Task Scheduler has the request, and the processes are
+    ended a moment later: a caller that goes on only once the launcher has gone waits for it
+    (``LauncherLock``). ``schtasks /Delete`` leaves a running instance alone, which lets the
     launcher unregister itself during its own teardown."""
 
     kind = "windows-task"
@@ -359,9 +433,11 @@ class WindowsTask(LoginService):
     def start(self) -> None:
         self._run("schtasks", "/Run", "/TN", self.task_name)
 
-    def stop(self) -> None:
-        if self.state() == "running":
+    def stop(self) -> bool:
+        running = self.state() == "running"
+        if running:
             self._run("schtasks", "/End", "/TN", self.task_name)
+        return running
 
     def uninstall(self) -> None:
         if self.state() != "absent":
@@ -428,8 +504,9 @@ class SystemdUser(LoginService):
     def start(self) -> None:
         self._run("systemctl", "--user", "start", self.unit)
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self._run("systemctl", "--user", "stop", self.unit, check=False)
+        return False  # ``systemctl stop`` returns once the unit's processes have ended
 
     def uninstall(self) -> None:
         if self.unit_path.exists():
@@ -487,8 +564,8 @@ class LaunchAgent(LoginService):
             self._run("launchctl", "bootstrap", self.domain, str(self.plist_path))
         self._run("launchctl", "kickstart", f"{self.domain}/{self.label}")
 
-    def stop(self) -> None:
-        self._run("launchctl", "bootout", f"{self.domain}/{self.label}", check=False)
+    def stop(self) -> bool:
+        return self._run("launchctl", "bootout", f"{self.domain}/{self.label}", check=False).returncode == 0
 
     def uninstall(self) -> None:
         self.stop()

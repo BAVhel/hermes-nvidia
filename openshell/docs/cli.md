@@ -78,8 +78,9 @@ itself. See [How it works](how-it-works.md#what-turning-on-does).
 Turns the sandbox off: stops the launcher and its sandbox, removes its login service and unmarks
 the profile.
 
-When no launcher answers, `off` stops the login service and asks the gateway to delete the
-profile's sandbox. It unmarks the profile only after that sandbox is gone from the gateway.
+When no launcher answers, `off` stops the login service, waits until the launcher has ended and
+asks the gateway to delete the profile's sandbox. It unmarks the profile only after the launcher
+has ended and that sandbox is gone from the gateway.
 
 Until then `off` exits with status 1 and prints "The sandbox couldn't be stopped (...). It stays
 switched on."

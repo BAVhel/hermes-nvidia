@@ -709,7 +709,10 @@ def test_sandbox_off_does_not_wait_for_a_launcher_that_does_not_answer(env, monk
     service is ended and removed here, the review is made from the files, and the marker goes."""
     layout = env["layout"]
     _on(env)
-    monkeypatch.setattr(SW, "running_launcher", lambda _layout: {"port": 47972, "pid": 1})
+    del env["log"][:]
+    # The launcher's process is there until its service is stopped: the service manager ends it then.
+    monkeypatch.setattr(SW, "running_launcher",
+                        lambda _layout: None if "stop" in env["log"] else {"port": 47972, "pid": 1})
     asked = []
 
     def no_answer(port, token, method, route, body=None, timeout=5.0):
@@ -717,7 +720,6 @@ def test_sandbox_off_does_not_wait_for_a_launcher_that_does_not_answer(env, monk
         return 0, None
 
     monkeypatch.setattr(SW, "launcher_call", no_answer)
-    del env["log"][:]
     result = SW.turn_off_here(layout, runtime=env["runtime"], manager=env["manager"], sleep=lambda s: None)
     assert asked == [("GET", "status", 5.0)]  # never the switch-off, which waits minutes for a teardown
     assert result["stopped"] == "service" and result["marker_cleared"] is True and result["state"] == "off"

@@ -103,7 +103,8 @@ The Sandbox page says "The sandbox isn't answering." and cannot turn such a sand
 
 `hermes -p <profile> sandbox off` says "The sandbox couldn't be stopped (...). It stays switched
 on." when the gateway did not delete the profile's sandbox, or did not answer.
-The page says the same after "Couldn't finish turning off:".
+It says so too when the profile's launcher was still running 30 seconds after its login service
+was stopped. The page says the same after "Couldn't finish turning off:".
 
 The profile stays switched on, and Hermes does not run it on this computer: the sandbox can still
 write the profile folder. Nothing was reverted.
@@ -113,6 +114,8 @@ write the profile folder. Nothing was reverted.
    The command then removes that sandbox's containers itself.
 3. On Windows, when the sandbox runs on a gateway named with `--openshell-gateway`, start that
    gateway first. The plugin cannot tell whether a gateway it does not run has ended.
+4. When the reason is "its launcher is still running", end the launcher's process and run the
+   command again. Signing out of the computer ends it too.
 
 ## The sandbox's gateway stopped
 

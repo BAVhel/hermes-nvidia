@@ -49,6 +49,13 @@ launcher stops the sandbox and removes its login service.
 - If the sandbox cannot be stopped, the profile stays marked. Run
   `hermes -p <profile> sandbox off`.
 
+### A switch-on that failed can leave the profile marked
+
+If a switch-on fails while the launcher does not answer its stop request, the launcher can mark
+the profile and be ended before it clears the mark.
+Hermes then says that the profile runs elsewhere although no sandbox runs.
+Run `hermes -p <profile> sandbox off`.
+
 ### A profile that is switched on and whose marker is gone
 
 If the run-elsewhere marker of a switched-on profile is removed, the launcher stops the sandbox
