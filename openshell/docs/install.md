@@ -227,6 +227,13 @@ Then select the profile in the profile rail and turn the sandbox on:
 
 ## Update
 
+Before you update the plugin, switch the sandbox off in every profile, on the Sandbox page or with
+`hermes -p <profile> sandbox off`.
+
+The update replaces the plugin's files and restarts nothing. A sandbox that stays on keeps running
+the build it was started with, and that build reviews its changes at switch-off, until you switch
+it off and on.
+
 | What | Command |
 |---|---|
 | Hermes | `hermes update` |
