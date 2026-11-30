@@ -782,7 +782,10 @@ def _interrupted(layout, number: int) -> int:
 
 def _cmd_off(args) -> int:
     """Exit 3 means only: an answer is needed (``--revert`` or ``--keep``), nothing was changed. Exit 1 with the
-    sandbox off: ``--revert`` was asked for, the changes could not be reviewed and nothing was reverted."""
+    sandbox off: ``--revert`` was asked for and the changes could not be reviewed. "Nothing was reverted." is
+    said when the answer says so: a revert that did not come back names no rows, and nothing is said of them.
+    A revert that reverted its rows and could not complete the record of the sandbox's versions is exit 0, as
+    every revert is whose rows are reverted: the sentence on stderr says what is incomplete."""
     from .launcher.layout import LayoutError, current_profile
     from .launcher.switch import HandbackNeeded, SwitchError, turn_off_here
 
@@ -798,12 +801,13 @@ def _cmd_off(args) -> int:
         return _fail(str(exc))
     print(json.dumps(result, indent=2))
     done = result.get("handback") or {}
-    nothing = bool(done.get("error")) and answer == "revert"
+    failed = bool(done.get("error")) and answer == "revert"
+    nothing = failed and not done.get("reverted") and not done.get("unfinished")
     if done.get("error"):
         print(f"hermes sandbox: Couldn't review the sandbox's changes ({done['error']}). "
               f"{'Nothing was reverted. ' if nothing else ''}The sandbox is off.", file=sys.stderr)
     _say_handed_back(layout, done, answer)
-    return 1 if nothing else 0
+    return 1 if failed else 0
 
 
 def _say_handed_back(layout, done: dict, answer) -> None:
@@ -816,7 +820,7 @@ def _say_handed_back(layout, done: dict, answer) -> None:
         print(f"Kept {_changes(len(kept))}.", file=sys.stderr)
     if reverted:
         where = ""
-        if done.get("held"):
+        if done.get("held") and not done.get("index_error"):  # an incomplete record names its folder itself
             folder = layout.state_dir / handback.STATE_DIRNAME / "held" / str(done["held"])
             where = f" The sandbox's {'version is' if len(reverted) == 1 else 'versions are'} in {folder}."
         print(f"Reverted {_changes(len(reverted))}.{where}", file=sys.stderr)

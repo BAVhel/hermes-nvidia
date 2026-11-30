@@ -1210,6 +1210,12 @@ def incomplete(view: dict, outcome: dict, turning: str = "off") -> str:
         return (f"{not_reverted(view, outcome['left'])} {stopped}{'The file' if one else 'The files'} could not be "
                 f"read: make {'it' if one else 'them'} readable, then turn {turning} again, or keep the changes "
                 f"(--keep).")
+    unsaved = {item.get("id") for item in outcome.get("skipped") or [] if item.get("reason") == handback.NOT_INDEXED}
+    if unsaved and unsaved.issuperset(outcome["left"]):
+        # Nothing was changed: the held folder could not take the sandbox's versions, and no app is in the way.
+        why = f" ({_cut(outcome['index_error'])})" if outcome.get("index_error") else ""
+        return (f"{not_reverted(view, outcome['left'])} {stopped}The sandbox's versions could not be saved{why}: "
+                f"free up disk space, then turn {turning} again, or keep the changes (--keep).")
     return (f"{not_reverted(view, outcome['left'])} {stopped}Close any app using this profile's "
             f"files, then turn {turning} again.")
 
@@ -1247,6 +1253,13 @@ def not_put_back(rels: list) -> str:
     kept (``missing`` in the revert's answer): three names at most, each cut as ``link_again`` cuts."""
     listed = ", ".join(_cut(rel) for rel in rels[:3]) + (f" and {len(rels) - 3} more" if len(rels) > 3 else "")
     return f"Couldn't put back {'1 file' if len(rels) == 1 else f'{len(rels)} files'} (no copy was kept): {listed}."
+
+
+def record_incomplete(why, folder) -> str:
+    """What a revert says when its rows are reverted and the index of the held folder does not hold all of the
+    sandbox's versions (``index_error`` in the revert's answer): why, and the folder with what was saved."""
+    return (f"Couldn't complete the record of the sandbox's versions ({_cut(why)}). What was saved is in "
+            f"{folder}.")
 
 
 def install_again(rels: list) -> str:
@@ -1409,6 +1422,11 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
     nobody listed that session. A revert that is late is told to stop (``handback.revert_within``): it changes
     nothing in the home after this function has answered, the rows it did not reach hold the switch as rows a
     revert could not put back do, and ``blocked`` says that the revert did not finish (``unfinished``).
+
+    A revert that cannot save the sandbox's versions changes nothing (``handback.NOT_INDEXED``): its rows hold
+    the switch like any row that is left, and ``blocked`` says what to do. A revert whose rows are reverted and
+    whose index of the held folder is not whole is no failed review: ``result`` names the rows, and
+    ``result["index_error"]`` and ``result["problem"]`` say that the record is incomplete, with the folder.
     """
     pins.release(layout, unhold=sandbox_gone)
     error = view.get("error")
@@ -1444,7 +1462,10 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
         log.warning("hand-back: profile %s is handed back without a review: %s", layout.name, error)
         if view.get("unreadable"):
             _close_quietly(layout)
-        return {"result": {"reverted": [], "kept": [], "held": None, "error": error}, "blocked": None}
+        # A revert that did not come back says nothing of its rows: ``unfinished`` keeps the answer from reading
+        # as "nothing was reverted".
+        return {"result": {"reverted": [], "kept": [], "held": None, "error": error,
+                           **({"unfinished": True} if stuck else {})}, "blocked": None}
     if not outcome["open"]:
         return {"result": None, "blocked": None}
     reverted = outcome["reverted"]
@@ -1470,6 +1491,10 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
         # Files the profile had that the sandbox removed or replaced and that no copy brings back: they are named.
         result.update(missing=missing,
                       problem=" ".join(filter(None, [result.get("problem"), not_put_back(missing)])))
+    if reverted and outcome.get("index_error"):
+        # The rows are reverted and the index of the held folder is not whole: both are said, with the folder.
+        said = record_incomplete(outcome["index_error"], outcome["held"])
+        result.update(index_error=outcome["index_error"], problem=" ".join(filter(None, [result.get("problem"), said])))
     if outcome["left"]:
         if answer != "keep":
             # A revert that was told to stop left rows for another cause than a file in use, and says so.

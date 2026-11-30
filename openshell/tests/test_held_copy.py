@@ -180,11 +180,13 @@ def test_a_file_that_changes_while_it_is_copied_stays_in_the_profile(box, monkey
 def test_a_copy_that_cannot_be_written_leaves_the_file_and_no_part_of_a_copy(box, monkeypatch):  # noqa: F811
     home, state = TH.taken(box)
     new = TH.put(home / "scripts" / "new.sh", BODY)
-    another_volume(monkeypatch, home, state)
+    seen = another_volume(monkeypatch, home, state)
     real = os.fsync
 
-    def full(fd):
-        raise OSError(errno.ENOSPC, "No space left on device")
+    def full(fd):  # no room is left once the file is being copied (the index of the held folder is written first)
+        if seen["crossed"]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd)
 
     monkeypatch.setattr(H.os, "fsync", full)
     done = H.revert(home, state, "all")

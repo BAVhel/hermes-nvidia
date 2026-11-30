@@ -165,3 +165,6 @@ The launcher records the folder as it is.
   kept, so Revert moves a changed install out whole and says which server to install again.
 - The copy taken at switch-on names the folders it covers. When it does not cover the program
   folders, the list says "Not fully checked" for them, and the next switch-on covers them.
+- Revert saves the sandbox's versions before it changes anything. If they cannot be saved, for
+  example because the disk is full, nothing is reverted and the profile stays switched on.
+  Free up disk space and switch off again, or keep the changes.

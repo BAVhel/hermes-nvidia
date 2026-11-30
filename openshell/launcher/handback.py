@@ -191,6 +191,11 @@ NOT_COPIED = "could not be copied whole: revert again"
 HELD_COPY_PIECE = 1 << 20       # bytes read at a time of a file that is copied to a held folder on another volume
 LINK_NOT_MADE = "the link could not be put back"  # why a revert skipped a link of the profile's own that is gone
 _LINK_TEXT_MAX = 4096           # characters of a link target that are looked at part by part (``_plain_folder``)
+INDEX = "held.json"             # the index of a held folder: the rows one revert took out of the home
+# Why a revert changed nothing: the index of its held folder could not be written before the first change, and
+# the sandbox's version of a reminder or of a link is kept nowhere else.
+NOT_INDEXED = "the sandbox's version could not be saved: free up disk space, then revert again"
+INDEX_NESTING = 64              # levels of lists and mappings in a job record that an index holds
 
 
 def host_written_trees() -> tuple:
@@ -1334,10 +1339,21 @@ def close(state_dir) -> dict:
 
 
 def held(state_dir) -> list[dict]:
-    """What earlier reverts moved out of the home, oldest first: ``[{"dir", "at", "rows"}]``."""
-    root = _store(state_dir) / "held"
-    indexes = [(name, _read_json(root / name / "held.json")) for name in _names(root)]
-    return [{"dir": name, **index} for name, index in indexes if isinstance(index, dict)]
+    """What earlier reverts moved out of the home, oldest first: ``[{"dir", "at", "rows"}]``, read from the index
+    of each held folder (``INDEX``). Every row is given with ``revert``, which says how far its revert came. An
+    index holds its rows in one of two forms. With ``revert``: ``pending`` for a row that was about to be
+    reverted when the index was written (the entry holds the sandbox's version as it was listed, and the revert
+    did not record how the row ended), and ``done`` for a row that was reverted. Without it: that index is
+    written once, after its rows were reverted, and each of its rows reads as ``done``. (``state`` is the row's
+    own, in both forms: the digest the list gave it.)"""
+    root, found = _store(state_dir) / "held", []
+    for name in _names(root):
+        index = _read_json(root / name / INDEX)
+        if isinstance(index, dict):
+            rows = index.get("rows") if isinstance(index.get("rows"), list) else []
+            found.append({"dir": name, **index, "rows": [{**row, "revert": row.get("revert") or "done"}
+                                                         for row in rows if isinstance(row, dict)]})
+    return found
 
 
 # -- diff -------------------------------------------------------------------------------------------
@@ -1762,12 +1778,36 @@ def keep(home, state_dir, row_ids="all", *, seen: Optional[dict] = None) -> dict
 
 # -- revert -----------------------------------------------------------------------------------------
 
+def _nested_within(value: Any, limit: int) -> bool:
+    """Whether the lists and mappings of *value* are nested *limit* levels deep at most. A loop over one level at
+    a time: each item is looked at once, and a value nested deeper is left after *limit* levels."""
+    level = [value]
+    for _ in range(limit + 1):
+        below: list = []
+        for item in level:
+            if isinstance(item, dict):
+                below.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                below.extend(item)
+        if not below:
+            return True
+        level = below
+    return False
+
+
+def _cause(exc: BaseException) -> str:
+    """Why a write failed, in the system's own words where it gives any ("No space left on device")."""
+    return str(getattr(exc, "strerror", None) or type(exc).__name__)
+
+
 class _Revert:
     def __init__(self, found: _Diff, skipped: list[dict], stop: Optional[threading.Event] = None):
         self.found, self.home, self.store, self.skipped = found, found.home, found.store, skipped
         self.stop = stop
         self.dir: Optional[Path] = None
-        self.index: list[dict] = []
+        self.entries: dict[str, dict] = {}   # the index of the held folder: one entry for each row, by its id
+        self.index_error: Optional[str] = None  # why that index does not hold all it is to hold
+        self.listed_jobs: Optional[dict] = None  # the jobs of the jobs file as the list read them, by id
         self.results: dict[str, dict] = {}
         self.left: list[str] = []
         self.unreverted: list[str] = []  # the profile's own files left as the sandbox changed them: no copy
@@ -1973,9 +2013,82 @@ class _Revert:
         return True
 
     def _done(self, row: dict, action: str, restored: bool, **extra) -> None:
+        """The row is reverted: the answer names it, and its entry in the index says how it ended and where the
+        sandbox's version is (``held``: a path below the held folder; ``link``: the target of a link that was
+        removed; ``job``: the reminder as the jobs file had it)."""
         self.results[row["id"]] = {"id": row["id"], "action": action, "restored": restored}
-        self.index.append({**_public(row), "action": action, "restored": restored,
-                           **{k: v for k, v in extra.items() if v is not None}})
+        kept = {k: v for k, v in extra.items() if v is not None}
+        if "job" in kept:
+            kept.update(self._job_entry(kept.pop("job")))
+        self.entries[row["id"]] = {**self.entries.get(row["id"], _public(row)), **kept, "revert": "done",
+                                   "action": action, "restored": restored}
+
+    def _job_entry(self, job: Any) -> dict:
+        """The part of an index entry that keeps the sandbox's job. A record nested deeper than ``INDEX_NESTING``
+        is no reminder Hermes writes and is left out, so that one record never keeps the index from being
+        written: the entry says so, and so does the revert's answer (``index_error``)."""
+        if _nested_within(job, INDEX_NESTING):
+            return {"job": job}
+        self.index_error = self.index_error or "a job record is nested too deep to be written"
+        return {"omitted": "job"}
+
+    def _listed(self, row: dict) -> dict:
+        """The sandbox's version of *row* as the list has it, where no file of the held folder keeps it: the job
+        of a reminder row, and the target of a link."""
+        if row["kind"] in ("cron_new", "cron_changed"):
+            if self.listed_jobs is None:
+                jobs = getattr(getattr(self.found, "scan", None), "jobs", None) or []
+                self.listed_jobs = {_job_id(job, n): job for n, job in enumerate(jobs)}
+            job = self.listed_jobs.get(row.get("_job"))
+            return self._job_entry(job) if job is not None else {}
+        rel = row.get("_rel")
+        there = self.found.now.get(self.home.fold(rel), (rel, _ABSENT))[1] if isinstance(rel, str) else _ABSENT
+        return {"link": there["link"]} if there["type"] == "link" and there.get("link") else {}
+
+    def _begin(self, rows: list[dict]) -> bool:
+        """Write the index of the held folder before anything is changed: one entry for each row that is about to
+        be reverted, marked ``"revert": "pending"``, with the sandbox's version where only the index keeps it
+        (``_listed``). False when it cannot be written (no room, a limit on the size of a file, a folder that
+        cannot be made): ``index_error`` says why, and no held folder stays."""
+        try:
+            for row in rows:
+                self.entries[row["id"]] = {**_public(row), **self._listed(row), "revert": "pending"}
+            _write_json(self._held() / INDEX, {"at": _stamp(), "rows": list(self.entries.values())})
+        except Exception as exc:
+            self.index_error = _cause(exc)
+            log.warning("hand-back: the index of the sandbox's versions could not be written (%s): nothing is "
+                        "reverted", self.index_error)
+            self._end([])
+            return False
+        return True
+
+    def _end(self, reverted: list) -> None:
+        """Write the index again once the steps are over: the rows that were reverted, each ``done``, with how it
+        ended. When that write fails the index of ``_begin`` stays, with every row ``pending``, and
+        ``index_error`` says why. A revert that reverted nothing leaves no index and no empty folder: the held
+        folder stays only when a step that failed part-way moved something into it."""
+        if self.dir is None:
+            return
+        if not reverted:
+            with suppress(OSError):
+                os.unlink(self.dir / INDEX)
+            folders, found = [os.fspath(self.dir)], []
+            while folders:  # the folders a step made before it failed, the deepest last
+                found.append(folders.pop())
+                folders += [os.path.join(found[-1], name) for name, st in _listing(found[-1])
+                            if st is not None and _kind(st) == "dir"]
+            for folder in reversed(found):
+                with suppress(OSError):
+                    os.rmdir(folder)  # an empty folder only: whatever a step moved in stays
+            if not os.path.lexists(self.dir):
+                self.dir = None
+            return
+        try:
+            _write_json(self.dir / INDEX, {"at": _stamp(), "rows": [self.entries[row_id] for row_id in reverted]})
+        except Exception as exc:
+            self.index_error = _cause(exc)
+            log.warning("hand-back: the index of %s could not be completed (%s): its rows stay listed as pending",
+                        self.dir, self.index_error)
 
     def _skip(self, rows, reason: str, left: bool = True) -> None:
         """Not reverted. *left*: the sandbox's version is still in the home (False when there is nothing of the
@@ -2494,6 +2607,11 @@ class _Revert:
         def of(*prefixes):
             return [row for row in rows if row["kind"].startswith(prefixes)]
 
+        if rows and not self._begin(rows):
+            # Without its index the held folder would not keep the sandbox's version of every row: nothing is
+            # changed, and the rows count as left.
+            self._skip(rows, NOT_INDEXED)
+            rows = []
         for row in of("link_"):  # links first: nothing below is restored through one
             self._try(self.link, row)
         for row in of("install_"):
@@ -2504,25 +2622,27 @@ class _Revert:
         self._try(self.cron_jobs, of("cron_new", "cron_changed", "cron_removed"))
         for row in of("folder_"):
             self._try(self.folder, row)
-        order = [row["id"] for row in rows]
-        reverted = [i for i in order if i in self.results]
-        if reverted:
-            place = {row_id: n for n, row_id in enumerate(order)}
-            self.index.sort(key=lambda item: place[item["id"]])
-            _write_json(self._held() / "held.json", {"at": _stamp(), "rows": self.index})
+        reverted = [row["id"] for row in rows if row["id"] in self.results]
+        self._end(reverted)
         return {"open": True, "reverted": reverted, "skipped": self.skipped, "left": sorted(self.left),
                 **({"unreverted": sorted(self.unreverted)} if self.unreverted else {}),
                 **({"reinstall": sorted(self.reinstall)} if self.reinstall else {}),
                 **({"relink": [{"path": path, "target": target} for path, target in self.relink.items()]}
                    if self.relink else {}),
                 **({"missing": sorted(self.missing)} if self.missing else {}),
+                **({"index_error": self.index_error} if self.index_error else {}),
                 "held": str(self.dir) if self.dir is not None else None, "results": [self.results[i] for i in reverted]}
 
 
 def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = None) -> dict:
     """Put the baseline back for the rows named: ids, ``"all"`` (every Tier 1 row), ``"unanswered"`` (those
     without a ``keep``) or ``"fixed"`` (those that are never offered: env files and credential stores). The
-    sandbox's version of each goes to ``handback/held/<time>/`` with an index (``held.json``). A row that no
+    sandbox's version of each goes to ``handback/held/<time>/`` with an index (``held.json``). The index is
+    written before the first change, with every row ``pending``, and again at the end with the rows that were
+    reverted (``held`` reads both). When it cannot be written first, nothing is changed: every row is skipped
+    with ``NOT_INDEXED`` and is in ``left``. ``index_error`` (only then, and when the index does not hold all
+    it is to hold after rows were reverted: its last write failed, or a job record was left out) says why;
+    ``reverted`` and ``results`` name what was reverted all the same. A row that no
     longer differs is skipped, so a second revert does nothing; so is a row where nothing of the sandbox's is in
     the home and no copy was kept (a credential file it removed): nothing can be done for it here. A row whose
     file cannot be moved or written is skipped with the reason and the others go on. Text the agent reads is
