@@ -12,6 +12,7 @@ import logging
 import ntpath
 import os
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -263,7 +264,7 @@ def fresh_shared_sign_in_dir(layout: ProfileLayout) -> Path:
     sign-in and reads as it does on a computer that is not signed in. The sandbox writes this folder (the lock
     file, and a copy of its stand-in sign-in when it has one), so neither the folder itself nor what is in it is
     followed: a link is taken off as a link. Raises ``OSError`` when something in it cannot be removed."""
-    return _emptied(shared_sign_in_dir(layout))
+    return _emptied(shared_sign_in_dir(layout), "sign-in")
 
 
 def install_state_dir(layout: ProfileLayout) -> Path:
@@ -279,7 +280,7 @@ def fresh_install_state_dir(layout: ProfileLayout) -> Path:
     """Make ``install_state_dir`` and empty it, for a sandbox that starts. The sandbox writes this folder (its
     lock), so neither the folder itself nor what is in it is followed. Raises ``OSError`` when something in it
     cannot be removed."""
-    return _emptied(install_state_dir(layout))
+    return _emptied(install_state_dir(layout), "install state")
 
 
 def is_plain_folder(path) -> bool:
@@ -298,55 +299,240 @@ def _is_plain(st) -> bool:
     return stat.S_ISDIR(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
-def plain_folder(folder: Path) -> Path:
+def plain_folder(folder: Path, role: str = "scratch") -> Path:
     """*folder* as a real folder, made if need be, for a folder the sandbox writes. What stands at *folder* is
     never followed: a symbolic link, a junction, another reparse point or a file there is taken off itself and a
-    folder is made in its place, so the launcher neither grants nor empties what such a link names. Raises
-    ``OSError`` when that cannot be done."""
+    folder is made in its place, so the launcher neither grants nor empties what such a link names. That is said
+    in the log with the folder's *role* (requests, sign-in, install state, scratch). Raises ``OSError`` when it
+    cannot be done."""
     folder = Path(folder)
     try:
         st = os.lstat(folder)
     except FileNotFoundError:
         st = None
+    found = None
     if st is not None and not _is_plain(st):
         if stat.S_ISDIR(st.st_mode):
+            found = "a link"
             os.rmdir(folder)  # a junction, or a folder that is a link of another kind: the link itself
         else:
+            found = "a link" if stat.S_ISLNK(st.st_mode) else "a file"
             os.unlink(folder)
     folder.mkdir(parents=True, exist_ok=True)
     if not is_plain_folder(folder):
         raise OSError(errno.ENOTDIR, "Not a folder of its own", str(folder))
+    if found:
+        # The folder is named by its role only: where a link led is text the sandbox chose.
+        log.warning("The sandbox's %s folder was %s; an empty folder is in its place.", role, found)
     return folder
 
 
-def _emptied(folder: Path) -> Path:
+# What Windows is asked for when a folder is held (``hold_folder``): CreateFileW's access, sharing, creation and
+# flag values, and the two attributes a handle is judged by.
+_LIST_DIRECTORY, _GENERIC_READ, _DELETE = 0x0001, 0x80000000, 0x00010000
+_SHARE_READ, _SHARE_WRITE = 0x1, 0x2
+_CREATE_NEW, _OPEN_EXISTING = 1, 3
+_BACKUP_SEMANTICS, _OPEN_REPARSE_POINT, _DELETE_ON_CLOSE = 0x02000000, 0x00200000, 0x04000000
+_ATTRIBUTE_DIRECTORY, _ATTRIBUTE_REPARSE_POINT = 0x10, 0x400
+_VOLUME_NAME_NT = 0x2
+_kernel32 = None
+
+
+class FolderHold:
+    """A folder the sandbox writes, held by this process so that it stays the folder it is (Windows).
+
+    A program in the sandbox can remove its own empty folder and put a link of the same name there, and a link
+    can be set on an empty folder where it stands. A look at the path and a listing of the path are two calls, and
+    the second one reads what such a link names. While a folder is held, Windows refuses both changes: a handle
+    of the folder itself that shares reading and writing but not deleting keeps its name from being removed or
+    renamed, and a file of the launcher's own inside it, open without sharing deletion, keeps the folder from
+    being empty, so no link is set on it. Files and folders inside are made, read and removed as before, by both
+    sides. ``keeper`` is the name of the launcher's file; it goes with the hold."""
+
+    def __init__(self, kernel32, folder_handle, keeper_handle, keeper: str):
+        self._kernel32, self._folder, self._file, self.keeper = kernel32, folder_handle, keeper_handle, keeper
+
+    def intact(self) -> bool:
+        """Whether what is held is a real folder at this moment, asked through the handle."""
+        return self._folder is not None and _handle_is_plain_folder(self._kernel32, self._folder)
+
+    def release(self) -> None:
+        """Let the folder go: the launcher's file is deleted as its handle closes, then the folder's handle."""
+        for name in ("_file", "_folder"):
+            handle = getattr(self, name)
+            setattr(self, name, None)
+            if handle is not None:
+                self._kernel32.CloseHandle(handle)
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+def hold_folder(folder) -> Optional[FolderHold]:
+    """Hold *folder* (``FolderHold``). None when it cannot be held: what stands there is no real folder (a
+    symbolic link, a junction, another reparse point, a file, nothing), another program has it open without
+    sharing, a call fails, or the system has no such hold. What was opened is judged through its handle, never
+    by the path again."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    try:
+        return _hold(str(folder))
+    except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError):
+        return None
+
+
+def _hold(path: str) -> Optional[FolderHold]:
+    import ctypes
+
+    kernel32 = _windows_calls()
+    none = (None, ctypes.c_void_p(-1).value)
+    folder = kernel32.CreateFileW(path, _LIST_DIRECTORY, _SHARE_READ | _SHARE_WRITE, None, _OPEN_EXISTING,
+                                  _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT, None)
+    keeper = None
+    try:
+        if folder in none or not _handle_is_plain_folder(kernel32, folder):
+            return None
+        # The name ends like a writer's temp file, so the reader of the requests folder passes over it.
+        name = f".held-{secrets.token_hex(8)}.tmp"
+        keeper = kernel32.CreateFileW(os.path.join(path, name), _GENERIC_READ | _DELETE, _SHARE_READ, None,
+                                      _CREATE_NEW, _DELETE_ON_CLOSE, None)
+        if keeper in none:
+            return None
+        # The file was made by a path. It counts only when it stands in the very folder that is held, and that
+        # folder is a real one after the file was made: a link set on the empty folder in between is found here.
+        inside = _final_path(kernel32, folder) + "\\" + name
+        if _final_path(kernel32, keeper).casefold() != inside.casefold() \
+                or not _handle_is_plain_folder(kernel32, folder):
+            return None
+        hold = FolderHold(kernel32, folder, keeper, name)
+        folder = keeper = None
+        return hold
+    finally:
+        for handle in (keeper, folder):
+            if handle not in none:
+                kernel32.CloseHandle(handle)
+
+
+def _windows_calls():
+    """kernel32 with the calls a hold uses, each with its argument types."""
+    global _kernel32
+    if _kernel32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+        k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        _kernel32 = k32
+    return _kernel32
+
+
+def _handle_is_plain_folder(kernel32, handle) -> bool:
+    """Whether *handle* is of a directory without the reparse attribute (BY_HANDLE_FILE_INFORMATION: the
+    attributes are its first field)."""
+    from ctypes import wintypes
+
+    info = (wintypes.DWORD * 13)()
+    if not kernel32.GetFileInformationByHandle(handle, info):
+        return False
+    return bool(info[0] & _ATTRIBUTE_DIRECTORY) and not info[0] & _ATTRIBUTE_REPARSE_POINT
+
+
+def _final_path(kernel32, handle) -> str:
+    """The path of what *handle* is open on, as the system names it. Raises ``OSError`` when it has none."""
+    import ctypes
+
+    size = 32768
+    text = ctypes.create_unicode_buffer(size)
+    length = kernel32.GetFinalPathNameByHandleW(handle, text, size, _VOLUME_NAME_NT)
+    if not 0 < length < size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return text.value
+
+
+# How often ``_emptied`` makes the folder real and tries to empty it as itself before it gives up.
+_EMPTY_TRIES = 3
+
+
+def _emptied(folder: Path, role: str = "scratch") -> Path:
     """*folder* as a real folder with nothing in it, made if need be. Nothing is followed: a link at *folder*
     itself is taken off and a folder made in its place (``plain_folder``), and each entry is removed as what it
-    is, a link as a link. An entry that is gone by the time it is removed is passed over. Raises ``OSError``
-    when something cannot be removed."""
-    plain_folder(folder)
-    with os.scandir(folder) as entries:
-        found = [entry.path for entry in entries]
-    for path in found:
-        _remove(path)
-    return folder
+    is, a link as a link. An entry that is gone by the time it is removed is passed over. A sandbox that is left
+    from a launcher that ended can run while this does, so the folder is emptied only as the folder that was
+    looked at (``_empty_as_itself``); when a link stands there by then, the folder is made real and emptied
+    once more, ``_EMPTY_TRIES`` times at most. Raises ``OSError`` when something cannot be removed."""
+    for _ in range(_EMPTY_TRIES):
+        plain_folder(folder, role)
+        if _empty_as_itself(folder):
+            return folder
+    raise OSError(errno.ENOTDIR, "Not a folder of its own", str(folder))
 
 
-def _remove(path) -> None:
+def _empty_as_itself(folder: Path) -> bool:
+    """Remove what is in *folder* without looking any name up through a link that is put where the folder is
+    meanwhile: the folder is held while it is emptied (``hold_folder``), or, where the system has no such hold,
+    everything goes through one descriptor of the folder itself. False when *folder* is no real folder at the
+    moment it is taken, or another one by the end; nothing behind a link is touched either way."""
+    if os.name == "nt":
+        hold = hold_folder(folder)
+        if hold is None:
+            return False
+        try:
+            with os.scandir(folder) as entries:
+                found = [entry.path for entry in entries if entry.name != hold.keeper]
+            for path in found:
+                _remove(path)
+        finally:
+            hold.release()
+        return True
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+            return False
+        raise
+    try:
+        with os.scandir(fd) as entries:
+            names = [entry.name for entry in entries]
+        for name in names:
+            _remove(name, fd)
+        try:
+            return os.path.samestat(os.fstat(fd), os.lstat(folder))
+        except OSError:
+            return False
+    finally:
+        os.close(fd)
+
+
+def _remove(path, dir_fd: Optional[int] = None) -> None:
     """Remove what is at *path* as what it is, from one look that follows no link: a real folder with all that
     is in it, a junction or a folder that is a link of another kind as the link itself, anything else by its
-    name. Nothing is done for an entry that is gone."""
+    name. With *dir_fd*, *path* is a name in the folder that descriptor is open on. Nothing is done for an entry
+    that is gone."""
     try:
-        st = os.lstat(path)
+        st = os.lstat(path, dir_fd=dir_fd)
         if _is_plain(st):
-            shutil.rmtree(path)
+            shutil.rmtree(path, dir_fd=dir_fd)
         elif stat.S_ISDIR(st.st_mode):
-            os.rmdir(path)
+            os.rmdir(path, dir_fd=dir_fd)
         else:
-            os.unlink(path)
+            os.unlink(path, dir_fd=dir_fd)
     except FileNotFoundError:
-        if os.path.lexists(path):
-            raise
+        try:
+            os.lstat(path, dir_fd=dir_fd)
+        except OSError:
+            return
+        raise
 
 
 def credential_paths(home: Path) -> list[Path]:
@@ -492,8 +678,8 @@ def profile_grants(layout: ProfileLayout, runtime: Runtime, folders: list[dict])
     for name in sandbox_readonly_dirs():
         (layout.home / name).mkdir(parents=True, exist_ok=True)
     box = box_dirs(layout)
-    for d in box.values():
-        plain_folder(d)
+    for name, d in box.items():
+        plain_folder(d, "requests" if name == "requests" else "scratch")
     grants = Grants(readonly=[*runtime.readonly_paths(), *(layout.home / n for n in sandbox_readonly_dirs())],
                     readwrite=[layout.home, *box.values()], denied=credential_paths(layout.home))
     if runtime.install_state is not None:

@@ -110,6 +110,16 @@ class _Listing:
         self._real.close()
 
 
+def _names(path, folder) -> bool:
+    """Whether *path*, as ``os.scandir`` was handed it, is *folder*: its name, or a descriptor of it."""
+    if isinstance(path, int):
+        try:
+            return os.path.samestat(os.fstat(path), os.stat(folder))
+        except OSError:
+            return False
+    return os.path.normcase(os.fsdecode(path)) == os.path.normcase(str(folder))
+
+
 def _watch(monkeypatch, folder, listed=None, looked=None):
     """Counts what the reader does with the listing of *folder*. *listed* runs once, after the first listing was
     read and before the reader looks at an entry; ``looked[name]`` runs once, after the first look at that entry."""
@@ -122,7 +132,7 @@ def _watch(monkeypatch, folder, listed=None, looked=None):
             change()
 
     def scandir(path="."):
-        if isinstance(path, int) or os.path.normcase(os.fsdecode(path)) != os.path.normcase(str(folder)):
+        if not _names(path, folder):
             return real(path)
         seen["opened"] += 1
         return _Listing(real(path), seen, step, after_listing.pop() if after_listing else None)

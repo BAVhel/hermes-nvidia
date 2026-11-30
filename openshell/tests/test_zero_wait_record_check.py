@@ -104,8 +104,12 @@ async def _refused_in_the_running_call(cards, conn, drv, host=SITE, live="live1"
 
 
 def _request_files(cards):
+    """The hook's files in the requests folder. The file the launcher keeps in a folder it holds (its name starts
+    with ``.held-``) is not one of them."""
     directory = cards._requests_dir
-    return sorted(p.name for p in directory.iterdir()) if directory is not None and directory.is_dir() else []
+    if directory is None or not directory.is_dir():
+        return []
+    return sorted(p.name for p in directory.iterdir() if not p.name.startswith(".held-"))
 
 
 # -- the recorded call, held at the tool boundary --------------------------------------------------------

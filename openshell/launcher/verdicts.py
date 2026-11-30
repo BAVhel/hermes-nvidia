@@ -20,14 +20,18 @@ OpenShell from the launcher's policy either way.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
 import stat
+import threading
 import time
 from itertools import islice
 from pathlib import Path
 from typing import Optional
+
+log = logging.getLogger("openshell.verdicts")
 
 VERDICTS_FILE = "verdicts.json"
 FORMAT = 1
@@ -167,29 +171,165 @@ def read_requests(directory: Optional[Path], now: Optional[float] = None) -> lis
     and the look at it. One poll looks at ``MAX_ENTRIES_PER_POLL`` entries at most, each once; the rest wait for a
     later poll, and oldest first holds among the entries looked at. Nothing the folder holds makes a poll raise.
 
-    The launcher runs as the user, so the folder is read only while it is a real folder: with a symbolic link, a
-    junction or another reparse point where the folder is, or with no folder, nothing is listed, read or removed.
-    What such a link names is not the sandbox's to hand to the launcher."""
+    The launcher runs as the user, and a program in the sandbox can put a link where the folder is at any moment,
+    so a poll never reads by a path it only looked at. Where the system has holds (``layout.FolderHold``) the
+    folder is read while it is held: by the hold of ``hold_requests`` for a folder the launcher polls, else by one
+    for this read. Elsewhere the folder is opened once without following a link, and the listing, every look,
+    every read and every removal go through that descriptor. With a symbolic link, a junction or another reparse
+    point where the folder is, with no folder, or without a hold, nothing is listed, read or removed: what a link
+    names is not the sandbox's to hand to the launcher."""
     if directory is None:
         return []
-    from .layout import is_plain_folder
-
-    if not is_plain_folder(directory):
-        return []
     now = time.time() if now is None else now
+    if os.name == "nt":
+        return _read_held(directory, now)
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    try:
+        return _take(_Folder(directory, fd), now)
+    finally:
+        os.close(fd)
+
+
+class _Folder:
+    """The requests folder as one poll reads it: by its path while the launcher holds the folder, or, with *fd*,
+    through that descriptor of the folder itself. Either way no name is looked up through a link that is put
+    where the folder is after the poll began."""
+
+    def __init__(self, path, fd: Optional[int] = None):
+        self.path, self.fd = str(path), fd
+
+    def _at(self, name: str) -> str:
+        return os.path.join(self.path, name) if self.fd is None else name
+
+    def listing(self):
+        return os.scandir(self.path if self.fd is None else self.fd)
+
+    def open(self, name: str) -> int:
+        return os.open(self._at(name), _OPEN_FLAGS, dir_fd=self.fd)
+
+    def unlink(self, name: str) -> None:
+        os.unlink(self._at(name), dir_fd=self.fd)
+
+    def rmdir(self, name: str) -> None:
+        os.rmdir(self._at(name), dir_fd=self.fd)
+
+
+class _Polled:
+    """A requests folder the launcher polls: its hold, how many pollers asked for it, and whether the log says
+    that it has none."""
+
+    def __init__(self):
+        self.lock = threading.Lock()  # one poll at a time, and no release while a poll reads
+        self.hold = None
+        self.pollers = 0
+        self.said = False
+        self.over = False
+
+
+_polled: dict[str, _Polled] = {}
+_polled_lock = threading.Lock()
+
+
+def _key(directory) -> str:
+    return os.path.normcase(os.path.abspath(str(directory)))
+
+
+def hold_requests(directory: Optional[Path]) -> bool:
+    """Hold the requests folder for as long as the launcher polls it (``layout.FolderHold``), so that a program in
+    the sandbox cannot put a link where the folder is between two polls or inside one. The launcher takes the
+    hold once the folder is a real one and before the sandbox's first process runs, and keeps it across the
+    sandbox's restarts until ``release_requests``. Every poll reads under it; a poll that finds no hold tries to
+    take one. Returns whether the folder is held. Where a poll reads through a descriptor of the folder nothing
+    is held, and False is returned."""
+    if directory is None or os.name != "nt":
+        return False
+    with _polled_lock:
+        polled = _polled.setdefault(_key(directory), _Polled())
+        polled.pollers += 1
+    with polled.lock:
+        return not polled.over and _held(directory, polled) is not None
+
+
+def release_requests(directory: Optional[Path]) -> None:
+    """The launcher stops polling the folder: its hold is let go, after a read that is under way has ended. A
+    folder that was asked for more than once is let go with the last of its pollers."""
+    if directory is None:
+        return
+    with _polled_lock:
+        polled = _polled.get(_key(directory))
+        if polled is not None:
+            polled.pollers -= 1
+            if polled.pollers > 0:
+                return
+            del _polled[_key(directory)]
+    if polled is not None:
+        with polled.lock:
+            polled.over = True
+            if polled.hold is not None:
+                polled.hold.release()
+                polled.hold = None
+
+
+def _held(directory, polled: _Polled):
+    """The hold of a polled folder: the one it has while that is a real folder, else a new one. None when the
+    folder cannot be held: the log says so once, nothing in the folder is touched, and the next poll tries
+    again."""
+    from .layout import hold_folder
+
+    if polled.hold is not None and not polled.hold.intact():
+        polled.hold.release()
+        polled.hold = None
+    if polled.hold is None:
+        polled.hold = hold_folder(directory)
+        if polled.hold is None:
+            if not polled.said:
+                polled.said = True
+                log.warning("The sandbox's requests folder cannot be held as a folder of its own; nothing in it is "
+                            "read, and cards asked for from inside the sandbox wait.")
+        elif polled.said:
+            polled.said = False
+            log.info("The sandbox's requests folder is held; its requests are read.")
+    return polled.hold
+
+
+def _read_held(directory, now: float) -> list[dict]:
+    """One poll of a folder that is read while it is held."""
+    from .layout import hold_folder
+
+    with _polled_lock:
+        polled = _polled.get(_key(directory))
+    if polled is not None:
+        with polled.lock:
+            if not polled.over:
+                hold = _held(directory, polled)
+                return _take(_Folder(directory), now, hold.keeper) if hold is not None else []
+    hold = hold_folder(directory)  # a read by a caller that does not poll: held for this read only
+    if hold is None:
+        return []
+    try:
+        return _take(_Folder(directory), now, hold.keeper)
+    finally:
+        hold.release()
+
+
+def _take(folder: _Folder, now: float, keeper: Optional[str] = None) -> list[dict]:
+    """The requests of one poll of *folder*. *keeper* is the launcher's own file in a held folder."""
     out = []
     taken = 0
-    for modified, name, path, size in sorted(_plain_files(directory)):
+    for modified, name, size in sorted(_plain_files(folder, keeper)):
         if name.endswith(".tmp"):
             if now - modified > 60:  # a writer that died mid-write
-                _unlink(path)
+                _unlink(folder, name)
             continue
         if taken >= MAX_REQUESTS_PER_POLL:
             break
         taken += 1
         rid = name[:-5] if name.endswith(".json") else ""
-        raw = b"" if size > MAX_REQUEST_BYTES else _read(path)
-        _unlink(path)
+        raw = b"" if size > MAX_REQUEST_BYTES else _read(folder, name)
+        _unlink(folder, name)
         try:
             request = parse_request(rid, raw)
         except Exception:
@@ -201,33 +341,36 @@ def read_requests(directory: Optional[Path], now: Optional[float] = None) -> lis
     return out
 
 
-def _plain_files(directory) -> list[tuple]:
-    """(modified, name, path, size) of the plain files among the first ``MAX_ENTRIES_PER_POLL`` entries of
-    *directory*, from one look at each that follows no link. An entry that is gone by the time it is looked at, or
-    that cannot be looked at, is passed over. A link, a pipe or an empty folder is never a request and is removed
-    with one call, so it does not use up the looks of every later poll; a folder that holds something stays."""
+def _plain_files(folder: _Folder, keeper: Optional[str] = None) -> list[tuple]:
+    """(modified, name, size) of the plain files among the first ``MAX_ENTRIES_PER_POLL`` entries of *folder*,
+    from one look at each that follows no link. An entry that is gone by the time it is looked at, or that cannot
+    be looked at, is passed over. A link, a pipe or an empty folder is never a request and is removed with one
+    call, so it does not use up the looks of every later poll; a folder that holds something stays. *keeper*,
+    the launcher's own file in a held folder, is passed over without a look."""
     found = []
     try:
-        with os.scandir(directory) as listing:
+        with folder.listing() as listing:
             for entry in islice(listing, MAX_ENTRIES_PER_POLL):
+                if entry.name == keeper:
+                    continue
                 try:
                     status = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
                 if stat.S_ISREG(status.st_mode):
-                    found.append((status.st_mtime, entry.name, entry.path, status.st_size))
+                    found.append((status.st_mtime, entry.name, status.st_size))
                 else:
-                    _discard(entry.path, status.st_mode)
+                    _discard(folder, entry.name, status.st_mode)
     except OSError:
         pass  # no folder, or a listing that ended early: the entries looked at so far are still taken
     return found
 
 
-def _read(path) -> bytes:
+def _read(folder: _Folder, name: str) -> bytes:
     """The bytes of a request file; nothing when it is gone, is not a plain file when it is opened, or holds
     more than ``MAX_REQUEST_BYTES`` (the size the listing gave is the size at that moment only)."""
     try:
-        fd = os.open(path, _OPEN_FLAGS)
+        fd = folder.open(name)
     except OSError:
         return b""
     try:
@@ -318,20 +461,20 @@ def _first_four(value) -> list:
     return value[:4] if isinstance(value, list) else []
 
 
-def _unlink(path) -> None:
+def _unlink(folder: _Folder, name: str) -> None:
     try:
-        os.unlink(path)
+        folder.unlink(name)
     except OSError:
         pass
 
 
-def _discard(path, mode: int) -> None:
+def _discard(folder: _Folder, name: str, mode: int) -> None:
     """Remove an entry that is no plain file with one call that follows no link: an empty folder goes, a folder
     that holds something stays."""
     try:
         if stat.S_ISDIR(mode):
-            os.rmdir(path)
+            folder.rmdir(name)
         else:
-            os.unlink(path)
+            folder.unlink(name)
     except OSError:
         pass

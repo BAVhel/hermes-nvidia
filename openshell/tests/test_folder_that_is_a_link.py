@@ -215,13 +215,22 @@ class _Listed:
         pass
 
 
+def _names(path, folder) -> bool:
+    """Whether *path*, as ``os.scandir`` was handed it, is *folder*: its name, or a descriptor of it."""
+    if isinstance(path, int):
+        try:
+            return os.path.samestat(os.fstat(path), os.stat(folder))
+        except OSError:
+            return False
+    return os.path.normcase(os.fsdecode(path)) == os.path.normcase(str(folder))
+
+
 def _after_the_listing(monkeypatch, folder, change):
     """Runs *change* once, after the next listing of *folder* was read and before anything is done with it."""
     real, waiting = os.scandir, [change]
 
     def scandir(path="."):
-        if isinstance(path, int) or not waiting or \
-                os.path.normcase(os.fsdecode(path)) != os.path.normcase(str(folder)):
+        if not waiting or not _names(path, folder):
             return real(path)
         with real(path) as listing:
             entries = list(listing)

@@ -104,10 +104,11 @@ from pathlib import Path
 from typing import Optional
 
 from . import categories
+from .layout import plain_folder
 from .refusals import (DENIED_RE as _DENIED_RE, MISSING_RE as _MISSING_RE, WRITE_TOOLS as _WRITE_TOOLS,  # noqa: F401
                        CANDIDATE, KEYLESS_WEB_HOSTS, ZERO_WAIT_SKEW, card_host, denied_in_events, failed_result,
                        host_path, refused_accesses, refused_between, refused_paths)
-from .verdicts import FINAL, Verdicts, dir_key, net_key, read_requests
+from .verdicts import FINAL, Verdicts, dir_key, net_key, hold_requests, read_requests, release_requests
 
 log = logging.getLogger("openshell.cards")
 
@@ -755,18 +756,28 @@ class Cards:
         if self.cards and self._sup is not None:
             self.verdicts.reset()
             if self._requests_dir is not None:
-                self._requests_dir.mkdir(parents=True, exist_ok=True)
+                # The requests folder is made a real folder and held here, before the supervisor starts the
+                # sandbox (``launcher_cli._serve``); the hold stays across the sandbox's restarts, until ``stop``.
+                try:
+                    plain_folder(self._requests_dir, "requests")
+                except OSError as exc:
+                    log.warning("The sandbox's requests folder could not be made (%s).", exc.strerror or exc)
+                hold_requests(self._requests_dir)
                 read_requests(self._requests_dir)  # a previous launcher's leftovers: nobody waits for them
             self._tasks = [asyncio.ensure_future(self._watch_loop()), asyncio.ensure_future(self._apply_loop()),
                            asyncio.ensure_future(self._request_loop())]
 
     async def stop(self) -> None:
+        polling = bool(self._tasks)  # the loops of ``start``: the requests folder is held for as long as they run
         self._notes_lost("the launcher stopped before the chat's next message")
         extra = [t for t in (self._confirming, self._detached_task, self._feed) if t is not None]
         for t in [*self._tasks, *self._continuing.values(), *extra]:
             t.cancel()
         await asyncio.gather(*self._tasks, *self._continuing.values(), *extra, return_exceptions=True)
         self._tasks, self._continuing, self._confirming, self._detached_task, self._feed = [], {}, None, None, None
+        if polling:
+            # The polling is over: the requests folder is let go, after a read that is under way has ended.
+            release_requests(self._requests_dir)
 
     def _notes_lost(self, why: str, chat: Optional[str] = None) -> None:
         """Notes that will not go out any more: one line each in the card log, so a note that was queued and
