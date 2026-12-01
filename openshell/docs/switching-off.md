@@ -74,6 +74,11 @@ next run that the scheduler moved along the schedule.
 A next run that the scheduler cannot have set is a row, and Revert puts the recorded one back.
 That holds for a job that runs once, for one on a calendar schedule and for one at an interval.
 
+On Linux, a script, a hook file or a program whose permissions changed is a row that says so, such
+as "permissions changed (755 to 644)". So is a folder that holds them.
+Revert sets the permissions back in place. A file or a folder that Revert puts back gets the
+permissions it had at switch-on.
+
 The settings under these keys can differ without a row. They change how Hermes looks, its
 limits and its housekeeping:
 

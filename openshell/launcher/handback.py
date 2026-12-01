@@ -13,6 +13,8 @@ when the sandbox was switched on, and compares the home with it before the profi
   never copied.
 * ``diff``           one row per changed file that runs here and per changed setting (Tier 1); counts and a list
   for the text the agent reads (Tier 2); a count for the other settings (``OTHER_SETTINGS``, ``OTHER_TEXTS``).
+  Where a file has permission bits (``_MODES``), a file that runs here or a folder that holds such files is a
+  row too when only those differ, and a revert sets them in place.
 * ``revert``         puts the baseline's value or file back for the rows named and moves the sandbox's version
   to ``handback/held/<time>/``. In config.yaml only the row's key changes (Hermes's round-trip YAML writer:
   comments, order and quoting stay; see ``_edit_config``). ``keep`` records an answer; ``close`` ends the baseline.
@@ -172,6 +174,12 @@ COPY_MAX_TOTAL = 128 * 1024 * 1024
 HASH_MAX_FILE = 64 * 1024 * 1024
 LINK_WALK_DEPTH = 3
 _READERS = 8 if os.name == "nt" else 1  # files read at a time after a listing (see _Scan._read_later)
+# Whether the permission bits of a file or a folder are compared and set. Windows keeps one such bit, the
+# read-only attribute, which decides nothing that runs: there a mode is no row and a revert sets none.
+_MODES = os.name != "nt"
+# Watched folders whose permissions Hermes sets by its own rule whenever it starts on this computer (owner-only,
+# or what its settings name). Such a start between switch-on and the review changes them, so they are not compared.
+_MODE_SET_BY_HERMES = ("hooks",)
 _MAX_REFERENCED = 200
 _SWAP_RETRIES = 3               # looks at a file that was replaced (by rename) between the look and the read
 _REREADS, _REREAD_PAUSE = 2, 0.05  # a settings file that does not parse is read again: a writer may be mid-way
@@ -555,12 +563,15 @@ def _private_dir(root, rel: str = "") -> Path:
 
 
 def _tighten(path) -> None:
-    """Owner-only for a file or a folder moved into the state folder, and everything below it; links are left."""
+    """Owner-only for a file or a folder moved into the state folder, and everything below it; links are left.
+    So is a file with a second name: its permissions are those of that name too, which is still where it was,
+    and the owner-only folders above the moved one keep everyone else from it."""
     todo = [os.fspath(path)] if os.name != "nt" else []
     while todo:
         item = todo.pop()
-        kind = _kind_at(item)
-        if kind in ("file", "dir"):
+        st = _lstat(item)
+        kind = "absent" if st is None else _kind(st)
+        if kind == "dir" or (kind == "file" and st.st_nlink < 2):
             with suppress(OSError):
                 os.chmod(item, 0o700 if kind == "dir" else 0o600)
         if kind == "dir":
@@ -1330,6 +1341,24 @@ def _same(base: dict, now: dict) -> bool:
     return (base["size"], base["mtime_ns"], base.get("unreadable")) == (now["size"], now["mtime_ns"], now.get("unreadable"))
 
 
+def _mode_of(entry: dict) -> Optional[int]:
+    """The permission bits an entry holds, or None. A record holds them for every file and folder as a number
+    (``"mode": 493`` is 0755); an entry without that number is read as one whose permissions are not known."""
+    mode = entry.get("mode")
+    return mode if type(mode) is int else None
+
+
+def _mode_differs(base: dict, now: dict) -> bool:
+    """Whether a file or a folder that is still one has other permissions than the record holds for it. Never on
+    Windows (``_MODES``), never for a link, and never when either side holds no mode."""
+    return (_MODES and base["type"] == now["type"] and now["type"] in ("file", "dir")
+            and None not in (_mode_of(base), _mode_of(now)) and _mode_of(base) != _mode_of(now))
+
+
+def _mode_detail(base: dict, now: dict) -> str:
+    return f"permissions changed ({_mode_of(base):03o} to {_mode_of(now):03o})"
+
+
 def _file_state(scan: _Scan, rel: str, parsed: Any) -> str:
     kind = scan.manifest.get(rel, _ABSENT)["type"]
     if kind != "file":
@@ -1416,8 +1445,11 @@ def _digest(state: Any) -> str:
     return hashlib.sha256(json.dumps(state, sort_keys=True, default=repr).encode("utf-8")).hexdigest()[:20]
 
 
-def _file_row_state(now: dict) -> list:
-    return [now["type"], now.get("sha256"), now.get("link"), now.get("size"), now.get("ino")]
+def _file_row_state(now: dict, mode: bool = False) -> list:
+    """What names a file row as it is. With *mode* (the row is one of permissions that differ) the permission
+    bits are part of it; a row without such a difference is named as an answer saved for it names it."""
+    state = [now["type"], now.get("sha256"), now.get("link"), now.get("size"), now.get("ino")]
+    return [*state, _mode_of(now)] if mode else state
 
 
 def _row(row_id: str, kind: str, label: str, name: str, detail: str, *, tier: int = 1, can_restore: bool = True,
@@ -1525,7 +1557,9 @@ class _Diff:
             if not was.get("copy"):
                 continue
             now = (self.home.entry(self.home.actual(rel))[0] if self.home.plain_parents(rel) else None) or _ABSENT
-            if now is not _ABSENT and _same(was, now):
+            same = now is not _ABSENT and _same(was, now)
+            mode = rel not in _WHOLE_FILE and _mode_differs(was, now)
+            if same and not mode:
                 continue
             if rel in _WHOLE_FILE:
                 self.now[key] = (rel, now)
@@ -1533,7 +1567,9 @@ class _Diff:
                 continue
             what = "removed" if now is _ABSENT else "changed"
             label = "Program file" if was.get("ref") else TIER1_TREES.get(rel.split("/")[0], "File")
-            self.rows.append(_row(f"file:{rel}", f"file_{what}", label, rel, what, state=_file_row_state(now), rel=rel))
+            detail = _mode_detail(was, now) if same else f"{what}, {_mode_detail(was, now)}" if mode else what
+            self.rows.append(_row(f"file:{rel}", f"file_{what}", label, rel, detail,
+                                  state=_file_row_state(now, mode), rel=rel, **({"chmod": True} if same else {})))
         for rel in self._named():
             if self.home.fold(rel) not in self.before and self.home.plain_parents(rel):
                 now = self.home.entry(self.home.actual(rel), read=False)[0]
@@ -1706,14 +1742,22 @@ class _Diff:
             return self._install(rel, was, now, cut)
         if tree in LISTED_TREES and self.home.fold("/".join(rel.split("/")[:tree.count("/") + 2])) in self.installs:
             return  # a program a setting names inside an install that is a row: that row covers it
+        # Permissions are compared for the files that run here and the folders that hold them. Not for a
+        # credential store: where there are permission bits, the sandbox is kept from these files. Not for the
+        # text the agent reads: its permissions decide nothing that runs here.
+        mode = (not store and known["tier"] == 1 and rel not in _MODE_SET_BY_HERMES and _mode_differs(was, now))
         if not store and "dir" in (was["type"], now["type"]) and (was["type"] == now["type"] or _ABSENT in (was, now)):
+            if mode:  # a folder that is there with other permissions is a row of its own, beside those of its files
+                self.rows.append(_row(f"file:{rel}", "file_changed", "Folder", rel, _mode_detail(was, now),
+                                      state=_file_row_state(now, True), rel=rel, chmod=True))
             return  # a folder that is there, came or went: its files are the rows
-        if was is not _ABSENT and now is not _ABSENT and _same(was, now):
+        same = was is not _ABSENT and now is not _ABSENT and _same(was, now)
+        if same and not mode:
             return
         what = "new" if was is _ABSENT else "removed" if now is _ABSENT else "changed"
         if (_tree_of(rel) or rel.split("/")[0]) in cut and what != "changed":
             return  # the listing did not finish there: only what both looks saw is compared
-        state = _file_row_state(now)
+        state = _file_row_state(now, mode)
         if store:
             # Beta decision: every credential store that changed is a row that is always reverted (``fixed``),
             # the sign-in store (auth.json) included, although only the env files have a pinned copy to come
@@ -1729,8 +1773,11 @@ class _Diff:
         elif known["tier"] == 1:
             label = ("Program file" if known.get("ref") else "Hook approvals" if rel == ALLOWLIST
                      else TIER1_TREES.get(_tree_of(rel) or "", "File"))
-            self.rows.append(_row(f"file:{rel}", f"file_{what}", label, rel, what, state=state, rel=rel,
-                                  can_restore=what == "new" or bool(was.get("copy")) or was["type"] == "link"))
+            # A file that differs in nothing but its permissions needs no copy: a revert sets them in place.
+            detail = _mode_detail(was, now) if same else f"{what}, {_mode_detail(was, now)}" if mode else what
+            self.rows.append(_row(f"file:{rel}", f"file_{what}", label, rel, detail, state=state, rel=rel,
+                                  can_restore=(same or what == "new" or bool(was.get("copy"))
+                                               or was["type"] == "link"), **({"chmod": True} if same else {})))
         else:
             label = TIER2_FILES.get(rel) or TIER2_TREES.get(rel.split("/")[0], "File")
             self.items.append(_row(f"t2:{rel}", f"file_{what}", label, rel, what, tier=2, state=state, rel=rel,
@@ -2057,13 +2104,43 @@ class _Revert:
         self._go()
         parts = base_rel.split("/")[:-1]
         for n in range(1, len(parts) + 1):
-            folder = self.home.actual("/".join(parts[:n]))
-            if _kind_at(folder) == "absent":
-                os.mkdir(folder)
+            self._make_folder("/".join(parts[:n]))
         if _kind_at(self.home.actual(base_rel)) == "dir":
             self._hold(base_rel)
-        _write(self.home.actual(base_rel), data, entry.get("mode") or 0o600)
+        mode = _mode_of(entry)  # a record that holds no mode for the file: owner-only
+        _write(self.home.actual(base_rel), data, 0o600 if mode is None else mode)
         return True
+
+    def _make_folder(self, rel: str) -> None:
+        """Make the folder *rel* where nothing is, with the permissions the record holds for that folder (those
+        of any new folder when the record holds none)."""
+        path = self.home.actual(rel)
+        if _kind_at(path) != "absent":
+            return
+        self._go()
+        os.mkdir(path)
+        was = self.found.before.get(self.home.fold(rel), (rel, _ABSENT))[1]
+        if _MODES and was["type"] == "dir" and _mode_of(was) is not None:
+            os.chmod(path, _mode_of(was))
+
+    def _mode_back(self, rel: str, was: dict, current: Optional[dict] = None) -> bool:
+        """Give the file or the folder at *rel* the permissions the record holds for it, when it has other ones
+        (``_mode_differs``; *current*: a look at it, when the caller has one). Nothing is moved or written, and
+        a link is left as it is. Returns whether the permissions were set."""
+        path = self.home.actual(rel)
+        current = current or self.home.entry(path, read=False)[0]
+        if current is None or not _mode_differs(was, current):
+            return False
+        self._go()
+        os.chmod(path, _mode_of(was))
+        return True
+
+    @staticmethod
+    def _mode_for(was: dict, path: str) -> int:
+        """The permissions a shared file is written with when it is edited: those the record holds for the file,
+        and those the file has when the record holds none."""
+        mode = _mode_of(was) if was["type"] == "file" else None
+        return stat.S_IMODE(os.lstat(path).st_mode) if mode is None else mode
 
     def _done(self, row: dict, action: str, restored: bool, **extra) -> None:
         """The row is reverted: the answer names it, and its entry in the index says how it ended and where the
@@ -2157,9 +2234,7 @@ class _Revert:
         try:
             parts = rel.split("/")[:-1]
             for n in range(1, len(parts) + 1):
-                folder = self.home.actual("/".join(parts[:n]))
-                if _kind_at(folder) == "absent":
-                    os.mkdir(folder)
+                self._make_folder("/".join(parts[:n]))
             _link_as_recorded(self.home.actual(rel), was)
         except (OSError, NotImplementedError, ValueError):
             self.relink[rel] = was.get("link") or ""  # named once, whichever rows ask for it
@@ -2200,15 +2275,18 @@ class _Revert:
     def _back(self, rel: str, entry: dict) -> bool:
         """Put back what the record has at *rel*, a path at or below a link that was taken out, and say whether
         it is there afterwards: a file is written from its copy, a folder is made, a link is made again. A file
-        of which no copy was kept is back only when it is still there as recorded. Nothing is written below a
-        link."""
+        of which no copy was kept is back only when it is still there as recorded. Each gets the permissions the
+        record holds for it. Nothing is written below a link."""
         if not self.home.plain_parents(rel):
             return False
         if entry["type"] == "file" and entry.get("copy"):
             return self._restore(rel)
         current = self.home.entry(self.home.actual(rel), read=False)[0]
         if current is not None:
-            return _same(entry, current)
+            if not _same(entry, current):
+                return False
+            self._mode_back(rel, entry, current)
+            return True
         if entry["type"] == "link":
             return self._relink(rel, entry)
         if entry["type"] != "dir":
@@ -2216,9 +2294,7 @@ class _Revert:
         self._go()
         parts = rel.split("/")
         for n in range(1, len(parts) + 1):
-            folder = self.home.actual("/".join(parts[:n]))
-            if _kind_at(folder) == "absent":
-                os.mkdir(folder)
+            self._make_folder("/".join(parts[:n]))
         return True
 
     def link(self, row: dict) -> None:
@@ -2253,6 +2329,11 @@ class _Revert:
         was = self.found.before.get(self.home.fold(rel), (rel, _ABSENT))[1]
         if was["type"] == "link":
             return self._link_back(row, rel, was)
+        if row.get("_chmod"):
+            # Nothing but the permissions differ: they are set in place, and nothing is moved or written.
+            if self._mode_back(rel, was):
+                return self._done(row, "restored", True)
+            return self._skip(row, "not changed", left=False)
         env = row["kind"].startswith("env_")
         if not env and was is not _ABSENT and not was.get("copy") and (row["tier"] == 2 or row["kind"] == "file_removed"):
             if row["kind"] == "file_removed":
@@ -2261,7 +2342,9 @@ class _Revert:
         if not env and was is not _ABSENT and not was.get("copy") and NO_COPY_REVERT == "leave":
             # The profile's own file, changed, and no copy to put back: taking the sandbox's version out would
             # leave the profile without the file. It stays, and the answer says so (never counted as reverted,
-            # never as a row that keeps the profile from being handed back).
+            # never as a row that keeps the profile from being handed back). What stays has the sandbox's bytes
+            # and the permissions of the record.
+            self._mode_back(rel, was)
             self.unreverted.append(row["id"])
             return self._skip(row, "no copy to restore: left as the sandbox changed it", left=False)
         current = self.home.entry(self.home.actual(rel))[0]
@@ -2330,6 +2413,7 @@ class _Revert:
                 copy = bool(entry.get("copy"))
                 current = self.home.entry(self.home.actual(base_rel), read=copy)[0]
                 if current is not None and _same(entry, current):
+                    self._mode_back(base_rel, entry, current)
                     continue
                 if copy:
                     self._hold(base_rel)
@@ -2433,11 +2517,9 @@ class _Revert:
                 return self.file(row)
             parts = base_rel.split("/")[:-1]
             for n in range(1, len(parts) + 1):
-                folder = self.home.actual("/".join(parts[:n]))
-                if _kind_at(folder) == "absent":
-                    self._go()
-                    os.mkdir(folder)
-            if self._swap(rel, seen, data, was.get("mode") or 0o600, hold=True):
+                self._make_folder("/".join(parts[:n]))
+            mode = _mode_of(was)
+            if self._swap(rel, seen, data, 0o600 if mode is None else mode, hold=True):
                 return self._done(row, "restored", True, held=f"files/{rel}" if seen[0] == "file" else None)
         self._skip(row, SAVED_MEANWHILE.format(rel))
 
@@ -2467,7 +2549,7 @@ class _Revert:
                 # that copy, byte for byte (the editor alone would keep an empty line or a comment the sandbox's
                 # block came with).
                 text = base
-            if self._swap(CONFIG, seen, text, stat.S_IMODE(os.lstat(path).st_mode), hold=True):
+            if self._swap(CONFIG, seen, text, self._mode_for(was, path), hold=True):
                 for row in rows:
                     self._done(row, "restored", True, held=f"files/{CONFIG}")
                 return
@@ -2591,6 +2673,7 @@ class _Revert:
 
     def _edit_jobs(self, rows: list[dict]) -> None:
         path = self.home.actual(JOBS)
+        was = self.found.before.get(self.home.fold(JOBS), (JOBS, _ABSENT))[1]
         base = _parse_jobs(_read_bytes(self.store / "base" / JOBS))
         before = {_job_id(job, n): job for n, job in enumerate(base[1])} if base else {}
         for _ in range(_SAVE_TRIES):
@@ -2599,7 +2682,7 @@ class _Revert:
             if parsed is None:
                 return self._skip(rows, "cron/jobs.json cannot be edited")
             data, done, passed = self._jobs_edited(rows, parsed[0], parsed[1], before)
-            if self._swap(JOBS, seen, data, stat.S_IMODE(os.lstat(path).st_mode)):
+            if self._swap(JOBS, seen, data, self._mode_for(was, path)):
                 for row, reason, left in passed:
                     self._skip(row, reason, left=left)
                 for row, action, theirs in done:  # reported once the file is written
@@ -2717,6 +2800,9 @@ def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = 
     that are not back because no copy was kept: below such a link, in a folder with more files than one listing
     takes (the row of either is reverted with ``restored`` false), and a file the sandbox removed (its row is
     skipped and not left).
+    A file or a folder whose permissions alone differ gets the recorded ones in place: nothing of it goes to the
+    held folder. Whatever a revert writes or makes again gets the permissions the record holds for it, and a
+    file that is moved out and has a second name keeps its own (``_tighten``).
     Once *stop* is set nothing more is changed in the home: the rows not reached are skipped and in ``left``."""
     found = _Diff(home, state_dir)
     if not found.open:
@@ -2801,7 +2887,9 @@ def _state_now(where: _Home, item: dict, doc: Optional[dict], jobs: Optional[lis
         return _digest(now.get("link"))
     if kind in ("config_file", "cron_file"):
         return _digest([now["type"], now.get("sha256"), now.get("link")])
-    return _digest(_file_row_state(now))
+    # As a row names it: without the permissions unless they were what differed.
+    states = [_digest(_file_row_state(now)), _digest(_file_row_state(now, True))]
+    return item["state"] if item.get("state") in states else states[0]
 
 
 def _kept_in_home(home, items: list) -> list[dict]:
@@ -2871,16 +2959,18 @@ def stamp(home, state_dir) -> str:
     """A short token that changes when the list ``diff`` gives may have changed: size and time of the two shared
     files, of the hook approvals, of the env files and the sign-in store, of the entries of the folders that run
     (``scripts``, ``hooks``; ``_STAMP_ENTRIES`` at most) and of the text folders' tops, and of the baseline, the
-    answers and the kept record. A few ``stat`` calls and no file is read, so a status that is polled can carry
-    it; whoever shows the list reads it again when the token differs. Never raises."""
+    answers and the kept record. Where permissions are compared (``_MODES``) those of each are part of it: they
+    change without a new size or time. A few ``stat`` calls and no file is read, so a status that is polled can
+    carry it; whoever shows the list reads it again when the token differs. Never raises."""
     parts: list = []
     try:
         where, store = _Home(home, None), _store(state_dir)
+        mode = (lambda st: (stat.S_IMODE(st.st_mode),)) if _MODES else (lambda st: ())
         top = [CONFIG, JOBS, ALLOWLIST, *ENV_FILES, "auth.json", ".anthropic_oauth.json", *TIER2_FILES, *TIER2_TREES]
         for path in [*(where.actual(rel) for rel in top),
                      *(os.path.join(str(store), name) for name in ("baseline.json", "answers.json", KEPT_FILE))]:
             st = _lstat(path)
-            parts.append(None if st is None else (_kind(st), st.st_size, st.st_mtime_ns))
+            parts.append(None if st is None else (_kind(st), st.st_size, st.st_mtime_ns, *mode(st)))
         left = _STAMP_ENTRIES
         stack = [where.actual(root) for root in COPIED_TREES]
         while stack and left > 0:
@@ -2888,7 +2978,7 @@ def stamp(home, state_dir) -> str:
             for name, st in _listing(folder):
                 left -= 1
                 kind = _kind(st)
-                parts.append((name, kind, st.st_size if kind == "file" else 0, st.st_mtime_ns))
+                parts.append((name, kind, st.st_size if kind == "file" else 0, st.st_mtime_ns, *mode(st)))
                 if kind == "dir":
                     stack.append(os.path.join(folder, name))
                 if left <= 0:

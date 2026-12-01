@@ -399,6 +399,16 @@ On a calendar schedule the review allows two more hours, for a zone that moves i
 A job that Hermes holds back while a provider's usage limit is reached can be listed with
 "changed (next_run_at)". Keep it, or revert it: the next run then follows the schedule again.
 
+### Permissions that the review does not compare
+
+On Linux the review compares the permissions of scripts, hook files, programs and the folders that
+hold them. It does not compare those of `config.yaml` and `cron/jobs.json`, of env files and
+credential stores, of skills, memories and `SOUL.md`, or of the files inside an MCP server install.
+Hermes sets the permissions of the `hooks` folder itself whenever it starts, so those are not compared.
+
+Revert writes `config.yaml` and `cron/jobs.json` with the permissions they had at switch-on whenever
+it changes one of them. On Windows the review compares no permissions.
+
 ### A sandboxed agent can turn usage sharing on
 
 A sandboxed agent can edit its own profile's `config.yaml` and so turn usage sharing on.
