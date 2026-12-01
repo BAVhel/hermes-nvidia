@@ -250,6 +250,12 @@ For a Nous Portal model, Hermes inside the sandbox asks Nous's own inference add
 An address set with `NOUS_INFERENCE_BASE_URL` in the profile's `.env` is used on this computer and
 is not handed in. Such a profile's Nous Portal model does not answer in the sandbox.
 
+### A message sent as the local model server stops
+
+The launcher looks at the local model server every 5 seconds. A message sent after the server
+stopped and before that look stays without a reply while Hermes in the sandbox retries the
+server's address. Stop the reply and send the message again.
+
 ## Sign-ins
 
 ### Sign in with the sandbox off
@@ -322,6 +328,13 @@ credential files there.
 
 Switch the sandbox off before you edit or replace a credential file by hand.
 
+### `auth.json` that is a link of your own
+
+When `auth.json` at the top of the profile folder is your own symbolic link to a file elsewhere,
+the launcher moves the link to the quarantine folder at switch-on and puts its own under the name.
+The review at switch-off lists `auth.json` as replaced under "Always reverted", and the switch-off
+puts your link back.
+
 ### Linux: a credential store that first appears while the sandbox runs
 
 `.env`, `.op.env`, `auth.json.corrupt` and, for a profile without a sign-in the sandbox can use,
@@ -343,6 +356,9 @@ Create such a file with the sandbox off.
 that is removed on this computer loses that mount. When it is made again, by hand or by the next
 `hermes backup --quick`, the sandbox can read it until the launcher finds it and restarts the
 sandbox, within about a second.
+
+The review at switch-off lists the folder that was made again under "Always reverted". The folder,
+with what Hermes wrote into it, is then kept in `openshell/<profile>/handback/held`.
 
 Remove such a folder with the sandbox off.
 
