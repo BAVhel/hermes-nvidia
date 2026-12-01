@@ -27,6 +27,9 @@
 * The provider rows of the status (``providers``) reach the page through ``settings_view.page_rows``: the fields
   the page reads and nothing else a row carries. Moving a key out of ``config.yaml`` is refused here in plain
   words: the route that does it belongs to the backend of a profile that is off.
+* The Local Models page's routes (``/api/local-models/*``) are answered here as well, through Hermes's own
+  handlers: the engine, the model store and the model server are this computer's, and a backend in the sandbox
+  sees none of them (local_models_page.py).
 """
 from __future__ import annotations
 
@@ -40,6 +43,7 @@ from typing import Callable, Optional
 from . import handback, pins
 from .driver import NotSupported, ProposalChanged
 from .layout import LayoutError
+from .local_models_page import LocalModelsRoutes
 from .proxy import HostHandler, Request
 from .settings_view import MOVE_WHILE_ON, config_payload, key_rows, status_providers
 from .spec import allow_entry, folder_from_entry, folders_from_body, network_from_body, network_policy, update_spec
@@ -106,6 +110,8 @@ class HostRoutes:
             ("DELETE", "/api/env"): self._env_delete, ("POST", "/api/env/reveal"): self._env_reveal,
             ("POST", "/api/providers/custom-endpoints"): self._endpoint_upsert,
         }
+        # The Local Models page asks about this computer, so its routes are answered here (local_models_page.py).
+        self._local_models = LocalModelsRoutes(supervisor)
 
     def match(self, method: str, path: str) -> Optional[HostHandler]:
         if path == PLUGIN_PREFIX or path.startswith(PLUGIN_PREFIX + "/"):
@@ -120,7 +126,7 @@ class HostRoutes:
             if m and method == "GET":
                 return lambda req, body: self._revision(int(m.group(1)))
             return _not_found
-        handler = self._credential.get((method, path))
+        handler = self._local_models.match(method, path) or self._credential.get((method, path))
         if handler is not None:
             return handler
         m = _CUSTOM_ENDPOINT_RE.fullmatch(path)

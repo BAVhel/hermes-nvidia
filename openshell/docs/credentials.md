@@ -68,14 +68,23 @@ The Sandbox page's "Network" section shows the model's address with "Allowed".
 ### Local Models
 
 A model chosen on Hermes's Local Models page runs on Hermes's own model server on this computer.
-The profile's `config.yaml` names no address for it, and the sandbox cannot see the server's state.
+The profile's `config.yaml` can name the server's address on this computer (`127.0.0.1` and a port).
+The sandbox cannot reach that address or see the server's state, so the sandbox's own settings name
+the address it can reach.
 
 - At every sandbox start the launcher reads the server's address and key on this computer.
   It never starts or stops the server.
 - The sandbox's own settings name that address. The profile's `config.yaml` is not changed.
 - The server's key stays on this computer. The sandbox gets a placeholder that is valid at the
   server's address only.
-- Another local model chosen while the sandbox is on is used with the next message.
+- One server serves every local model. The model's name comes from the profile's `config.yaml`.
+
+While the sandbox is on, Hermes's Local Models page still shows this computer: the installed engine,
+the downloaded models, the server and what it has loaded. The launcher answers the page on this
+computer, because a sandbox sees none of these.
+
+The page's controls change nothing while the sandbox is on. Each one answers "Turn the sandbox off
+for this profile to change local models here."
 
 While the sandbox is on, the launcher looks at the server every 5 seconds.
 
