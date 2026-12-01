@@ -111,7 +111,7 @@ class HostRoutes:
             ("POST", "/api/providers/custom-endpoints"): self._endpoint_upsert,
         }
         # The Local Models page asks about this computer, so its routes are answered here (local_models_page.py).
-        self._local_models = LocalModelsRoutes(supervisor)
+        self._local_models = LocalModelsRoutes(supervisor, self._config_write, self._changed_inside)
 
     def match(self, method: str, path: str) -> Optional[HostHandler]:
         if path == PLUGIN_PREFIX or path.startswith(PLUGIN_PREFIX + "/"):
@@ -551,6 +551,31 @@ class HostRoutes:
                 self._handback_view = None
         return self._mark_written(status, payload, extra)
 
+    async def _config_write(self, call, paths: tuple):
+        """Run *call*, a handler of Hermes's that writes this profile's config.yaml for the user. The settings
+        at *paths* (as ``handback.tier1_paths`` names them) that differ afterwards join the baseline, so the
+        review does not list them as the sandbox's. The hand-back lock is held for the two looks and not for
+        the call, which can take as long as a model server needs to start."""
+        layout = self._sup.layout
+        async with self._handback_lock:
+            seen = await asyncio.to_thread(_handback_before, layout)
+        result = await call()
+        if result[0] < 300:
+            async with self._handback_lock:
+                await asyncio.to_thread(_config_written, layout, seen, paths)
+                self._handback_view = None
+        return result
+
+    async def _changed_inside(self, key: str) -> list:
+        """The rows of the hand-back's list for the section *key* of config.yaml: what the sandbox changed
+        there since it was switched on. A list that cannot be made counts as a change."""
+        async with self._handback_lock:
+            view = await asyncio.to_thread(review, self._sup.layout, quick=True)
+        if view.get("error"):
+            return [view["error"]]
+        ids = [str(row.get("id") or "") for row in view.get("rows") or [] if isinstance(row, dict)]
+        return [row for row in ids if row == f"cfg:{key}" or row.startswith(f"cfg:{key}.")]
+
     def _model(self, body: bytes, model_cls):
         from pydantic import ValidationError
 
@@ -664,6 +689,21 @@ def _handback_written(layout, before: Optional[dict], endpoint: bool, files=(".e
             wrote = [path for path in set(before) | set(after)
                      if before.get(path) != after.get(path) and path[0] in _ENDPOINT_KEYS]
         handback.update_baseline_for_host_write(layout.home, layout.state_dir, files=list(files), config_keys=wrote)
+    except Exception as exc:
+        log.warning("hand-back: a write of the user's could not join the baseline: %s", exc)
+
+
+def _config_written(layout, before: Optional[dict], paths: tuple) -> None:
+    """The user's own write of config.yaml through a host route becomes part of the baseline: of the settings
+    at *paths*, the ones whose state differs from *before*. Whatever else changed in config.yaml meanwhile
+    stays the sandbox's. Never fails the write."""
+    if before is None:
+        return
+    try:
+        after = handback.tier1_paths(layout.home)
+        wrote = [path for path in paths if before.get(path) != after.get(path)]
+        if wrote:
+            handback.update_baseline_for_host_write(layout.home, layout.state_dir, config_keys=wrote)
     except Exception as exc:
         log.warning("hand-back: a write of the user's could not join the baseline: %s", exc)
 

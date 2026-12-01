@@ -6,17 +6,19 @@ sandbox, where a backend sees no engine, no model and no server.
 
 Hermes's handlers are the real ones. What they reach of this computer is replaced at Hermes's own boundary (the
 installed engine, the server's recorded address, the server's answers, the hardware probe, the model catalog and
-the model search), so nothing is started, probed or fetched. The profile is a folder of the test, bound as the
-process home the way a launcher's process has it.
+the model search, the engine's installer and the server's start and stop), so nothing is started, probed or
+fetched. The profile is a folder of the test, bound as the process home the way a launcher's process has it.
 """
 import asyncio
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from openshell.launcher import handback as H
 from openshell.launcher import host_routes as HR
 from openshell.launcher import layout as L
 from openshell.launcher.proxy import MAX_HEAD, Proxy, Upstream, parse_head
@@ -27,7 +29,12 @@ KEY = "sk-local-" + "k" * 24
 SERVER = {"base_url": "http://127.0.0.1:9/v1", "api_key": KEY}
 CONFIG = ("model:\n  provider: llamacpp\n  default: qwen-q4\n  base_url: http://127.0.0.1:18434/v1\n"
           "local_runtime:\n  enabled: true\n")
-REFUSED = "Turn the sandbox off for this profile to change local models here."
+STORE_REFUSED = "Turn the sandbox off for this profile to download, add or delete a model."
+CHOOSE_REFUSED = "Turn the sandbox off for this profile to choose a local model here."
+SET_UP_REFUSED = "Turn the sandbox off for this profile to set up local models."
+SETTINGS_CHANGED = ("The sandbox changed this profile's local model settings. Turn the sandbox off for this "
+                    "profile and review the changes first.")
+OTHERS_SERVER = "Another Hermes process owns this server, or its ownership could not be verified"
 CHANGES = [("POST", "runtime/install", {"backend": None}), ("POST", "download", {"model_id": "qwen"}),
            ("POST", "download/pause", {"job_id": "abc"}), ("POST", "download/resume", {"job_id": "abc"}),
            ("DELETE", "models/qwen-q4", None), ("POST", "quickstart", {"model_id": None}),
@@ -35,10 +42,9 @@ CHANGES = [("POST", "runtime/install", {"backend": None}), ("POST", "download", 
            ("POST", "activate", {"model_id": "qwen-q4"}),
            ("POST", "download-browsed", {"repo": "org/qwen-GGUF", "paths": ["qwen-q4.gguf"]}),
            ("POST", "sideload", {"path": "C:/models/qwen-q4.gguf"})]
-CHANGING_HANDLERS = ("local_models_runtime_install", "local_models_download", "local_models_download_pause",
-                     "local_models_download_resume", "local_models_delete", "local_models_quickstart",
-                     "local_models_server", "local_models_eject", "local_models_activate",
-                     "local_models_download_browsed", "local_models_sideload")
+# Hermes's handlers of the routes that are refused: a call of one is recorded in ``changed``.
+REFUSED_HANDLERS = ("local_models_download", "local_models_delete", "local_models_quickstart",
+                    "local_models_activate", "local_models_download_browsed", "local_models_sideload")
 
 
 def _write(path, text):
@@ -49,10 +55,14 @@ def _write(path, text):
 @pytest.fixture
 def computer(tmp_path, monkeypatch):
     """A Hermes data folder with the profile ``work``, bound as the process home. ``engine``, ``server`` and
-    ``loaded`` are what this computer has; ``asked`` records what Hermes's handlers asked of the network and
-    ``changed`` every call of a handler that changes something."""
+    ``loaded`` are what this computer has; ``asked`` records what Hermes's handlers asked of the network,
+    ``changed`` every call of a handler whose route is refused, ``router`` what the server was told,
+    ``installs`` every engine install and ``lifecycle`` every start, stop or restart of the server that Hermes
+    was asked for. ``stops_recorded``: whether Hermes can stop the server the state file records (False while
+    another live process owns it)."""
     import pm
-    from hermes_cli.local_runtime import binaries, catalog, hardware, hf_browse, load_progress, presets
+    from hermes_cli.local_runtime import (binaries, bootstrap, catalog, hardware, hf_browse, load_progress, presets,
+                                          recovery)
     from hermes_cli.web_routers import local_models as core
 
     root = tmp_path / "root"
@@ -60,12 +70,16 @@ def computer(tmp_path, monkeypatch):
     _write(home / "config.yaml", CONFIG)
     monkeypatch.setenv("HERMES_HOME", str(home))
     box = SimpleNamespace(root=root, home=home, layout=L.ProfileLayout(name="work", home=home, root=root),
-                          engine=None, server=None, loaded={}, asked=[], changed=[], core=core,
-                          real_engine=binaries.installed_engine)
+                          engine=None, server=None, loaded={}, asked=[], changed=[], core=core, router=[],
+                          installs=[], lifecycle=[], stops_recorded=False,
+                          real_engine=binaries.installed_engine, real_backend=binaries.resolve_backend)
     box.installed = lambda backend: box.engine
+    box.backend = lambda requested: "cpu"
 
     def router(endpoint, path, *, timeout, payload=None):
-        assert endpoint == box.server and payload is None
+        assert endpoint == box.server
+        if payload is not None:
+            return box.router.append((path, payload))
         if path == "/models":
             return {"data": [{"id": name, "status": {"value": state}} for name, state in box.loaded.items()]}
         return {"default_generation_settings": {"n_ctx": 65536}}
@@ -79,7 +93,16 @@ def computer(tmp_path, monkeypatch):
         return [SimpleNamespace(label="Q4_K_M", paths=("qwen-q4.gguf",), total_bytes=4, fit="fits-gpu")]
 
     monkeypatch.setattr(binaries, "installed_engine", lambda backend="auto", **kw: box.installed(backend))
-    monkeypatch.setattr(binaries, "resolve_backend", lambda requested="auto", **kw: "cpu")
+    monkeypatch.setattr(binaries, "resolve_backend", lambda requested="auto", **kw: box.backend(requested))
+    monkeypatch.setattr(binaries, "ensure_engine", lambda backend, **kw: (
+        box.installs.append(backend), binaries.Engine(backend, "b7000", Path("llama-server")))[1])
+    monkeypatch.setattr(bootstrap, "get_supervisor", lambda: None)
+    monkeypatch.setattr(bootstrap, "ensure_local_runtime", lambda config, force=False: (
+        box.lifecycle.append(("start", force)), SimpleNamespace(models=dict))[1])
+    monkeypatch.setattr(bootstrap, "shutdown_local_runtime", lambda: box.lifecycle.append("stop"))
+    monkeypatch.setattr(bootstrap, "refresh_local_runtime", lambda: box.lifecycle.append("restart"))
+    monkeypatch.setattr(recovery, "stop_recorded_orphan", lambda: (
+        box.lifecycle.append("stop recorded"), box.stops_recorded)[1])
     monkeypatch.setattr(binaries, "pinned_tag", lambda backend: "b7000")
     monkeypatch.setattr(pm, "installed_package", lambda name, **kw: object())
     monkeypatch.setattr(core, "_state_endpoint", lambda: box.server)
@@ -97,7 +120,7 @@ def computer(tmp_path, monkeypatch):
     monkeypatch.setattr(hf_browse, "priced_repo_files", files)
     monkeypatch.setattr(core, "_JOBS", {})
     monkeypatch.setattr(core, "_RUNNING", {})
-    for name in CHANGING_HANDLERS:
+    for name in REFUSED_HANDLERS:
         monkeypatch.setattr(core, name, lambda *a, _name=name, **kw: box.changed.append(_name))
     box.routes = HR.HostRoutes(SimpleNamespace(layout=box.layout), lambda: None)
     return box
@@ -120,6 +143,29 @@ def _set_up(box):
     box.engine = binaries.Engine("cpu", "b7000", Path("llama-server"))
     box.server, box.loaded = dict(SERVER), {"qwen-q4": "loaded"}
     _write(box.root / "models" / "qwen-q4.gguf", "GGUF")
+
+
+def _cfg_rows(box):
+    """The settings of config.yaml the review lists as changed by the sandbox."""
+    rows = H.diff(box.home, box.layout.state_dir)["rows"]
+    return sorted(row["id"] for row in rows if row["id"].startswith("cfg:"))
+
+
+def _as_the_sandbox(box, old, new):
+    """Edit the profile's config.yaml the way a program in the sandbox does: in the file."""
+    path = box.home / "config.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert old in text
+    _write(path, text.replace(old, new))
+
+
+def _job_done(box, job_id):
+    for _ in range(100):
+        status, job, _extra = _ask(box.routes, "GET", "jobs/" + job_id)
+        if status == 200 and job["status"] != "running":
+            return job
+        time.sleep(0.05)
+    raise AssertionError("the job did not end")
 
 
 def _within(seconds, call):
@@ -213,13 +259,129 @@ def test_a_handler_that_refuses_or_fails_answers_as_hermes_route_does(computer, 
 
 # -- what changes something is refused, and nothing is passed on ------------------------------------------------
 
-def test_a_route_that_changes_something_is_refused_with_one_sentence(computer):
+def test_adding_deleting_and_choosing_a_model_are_refused_with_one_sentence_each(computer):
     _set_up(computer)
     before = (computer.home / "config.yaml").read_bytes()
+    sentences = {"download": STORE_REFUSED, "download-browsed": STORE_REFUSED, "sideload": STORE_REFUSED,
+                 "models/qwen-q4": STORE_REFUSED, "activate": CHOOSE_REFUSED, "quickstart": SET_UP_REFUSED}
     for method, path, body in CHANGES:
-        assert _ask(computer.routes, method, path, body) == (409, {"detail": REFUSED, "sandboxed": True}, {}), path
+        if path in sentences:
+            assert _ask(computer.routes, method, path, body) == (
+                409, {"detail": sentences[path], "sandboxed": True}, {}), path
     assert computer.changed == [] and (computer.home / "config.yaml").read_bytes() == before
     assert (computer.root / "models" / "qwen-q4.gguf").exists()
+    assert computer.lifecycle == [] and computer.installs == [] and computer.router == []
+    # The page shows of a refusal what stands before the next quotation mark, so a sentence holds none.
+    assert not any('"' in sentence for sentence in (STORE_REFUSED, CHOOSE_REFUSED, SET_UP_REFUSED, SETTINGS_CHANGED))
+
+
+# -- what the user does to this computer's engine and server runs here ------------------------------------------
+
+def test_ejecting_a_model_asks_the_server_that_runs(computer):
+    _set_up(computer)
+    assert _ask(computer.routes, "POST", "eject", {"model_id": "qwen-q4"}) == (200, {"ok": True}, {})
+    assert computer.router == [("/models/unload", {"model": "qwen-q4"})] and computer.lifecycle == []
+    computer.server = None
+    assert _ask(computer.routes, "POST", "eject", {"model_id": "qwen-q4"}) == (
+        409, {"detail": "local server is not running"}, {})
+    status, payload, _ = _ask(computer.routes, "POST", "eject", {"model": "qwen-q4"})
+    assert status == 422 and isinstance(payload["detail"], str) and len(payload["detail"]) <= 300
+    assert _ask(computer.routes, "POST", "eject", ["qwen-q4"])[0] == 422
+
+
+def test_the_engine_is_installed_by_a_job_of_this_process_and_no_server_is_restarted(computer):
+    _set_up(computer)
+    routes = computer.routes
+    status, started, _ = _ask(routes, "POST", "runtime/install", {"backend": None})
+    assert status == 200 and (started["backend"], started["tag"]) == ("cpu", "b7000")
+    job = _job_done(computer, started["job_id"])
+    assert (job["kind"], job["status"], job["error"]) == ("runtime-install", "done", None)
+    assert computer.installs == ["cpu"] and computer.lifecycle == []
+    assert [row["job_id"] for row in _ask(routes, "GET", "jobs")[1]["jobs"]] == [started["job_id"]]
+    # Pause and resume act on the jobs of this process: this one is over, and no other job is known here.
+    this = {"job_id": started["job_id"]}
+    assert _ask(routes, "POST", "download/pause", this) == (200, {"ok": True, "paused": False}, {})
+    assert _ask(routes, "POST", "download/resume", this) == (200, {"ok": True, "resumed": False}, {})
+    for path in ("download/pause", "download/resume"):
+        assert _ask(routes, "POST", path, {"job_id": "abc"}) == (404, {"detail": "unknown download job"}, {})
+        assert _ask(routes, "POST", path, {})[0] == 422
+
+
+def test_the_server_is_turned_on_and_off_by_the_users_request_alone(computer):
+    _set_up(computer)
+    routes, config = computer.routes, computer.home / "config.yaml"
+    for path in ("status", "hardware", "catalog", "jobs", "search?q=qwen"):
+        assert _ask(routes, "GET", path)[0] == 200
+    for method, path, body in CHANGES:
+        if path != "server":
+            _ask(routes, method, path, body)
+    assert computer.lifecycle == []  # nothing but the page's own switch starts, stops or restarts the server
+    # Another Hermes process runs the server: Hermes's handler stops nothing and says so.
+    before = config.read_bytes()
+    assert _ask(routes, "POST", "server", {"action": "stop"}) == (409, {"detail": OTHERS_SERVER}, {})
+    assert computer.lifecycle == ["stop recorded"] and config.read_bytes() == before
+    # No server runs: off is written for the profile, and on starts one through Hermes's handler.
+    computer.server, computer.stops_recorded, computer.lifecycle[:] = None, True, []
+    assert _ask(routes, "POST", "server", {"action": "stop"}) == (200, {"ok": True, "action": "stop"}, {})
+    assert "enabled: false" in config.read_text(encoding="utf-8") and computer.lifecycle == ["stop recorded"]
+    assert _ask(routes, "POST", "server", {"action": "start"}) == (200, {"ok": True, "action": "start"}, {})
+    assert "enabled: true" in config.read_text(encoding="utf-8")
+    assert computer.lifecycle == ["stop recorded", ("start", True)]
+    assert _ask(routes, "POST", "server", {"action": "explode"}) == (
+        400, {"detail": "action must be 'stop' or 'start'"}, {})
+    assert _ask(routes, "POST", "server", {})[0] == 422 and len(computer.lifecycle) == 2
+
+
+def test_turning_the_server_on_or_off_is_the_users_own_write_in_the_review(computer):
+    _set_up(computer)
+    computer.server, computer.stops_recorded = None, True
+    routes = computer.routes
+    assert _ask(routes, "POST", "server", {"action": "start"})[0] == 200  # the file as Hermes writes it
+    H.take_baseline(computer.home, computer.layout.state_dir)
+    assert _cfg_rows(computer) == []
+    assert _ask(routes, "POST", "server", {"action": "stop"})[0] == 200
+    assert "enabled: false" in (computer.home / "config.yaml").read_text(encoding="utf-8")
+    assert _cfg_rows(computer) == []  # the user's own write is no change of the sandbox's
+    assert _ask(routes, "POST", "server", {"action": "start"})[0] == 200
+    assert _cfg_rows(computer) == []
+    # The same setting written in the file by a program in the sandbox is listed.
+    _as_the_sandbox(computer, "enabled: true", "enabled: false")
+    assert _cfg_rows(computer) == ["cfg:local_runtime.enabled"]
+
+
+def test_no_server_and_no_engine_come_from_settings_the_sandbox_changed(computer):
+    _set_up(computer)
+    computer.server, computer.stops_recorded = None, True
+    routes = computer.routes
+    assert _ask(routes, "POST", "server", {"action": "start"})[0] == 200
+    H.take_baseline(computer.home, computer.layout.state_dir)
+    computer.lifecycle[:] = []
+    _as_the_sandbox(computer, "enabled: true", "enabled: true\n  port: 18999\n  models_max: 64")
+    refusal = (409, {"detail": SETTINGS_CHANGED, "sandboxed": True}, {})
+    assert _ask(routes, "POST", "server", {"action": "start"}) == refusal
+    assert _ask(routes, "POST", "runtime/install", {"backend": None}) == refusal
+    assert computer.lifecycle == [] and computer.installs == []
+    # Turning the server off, ejecting a model and every read still answer, and the user's own write takes
+    # nothing of the sandbox's into the review's baseline.
+    assert _ask(routes, "POST", "server", {"action": "stop"})[0] == 200
+    assert _ask(routes, "GET", "status")[0] == 200
+    assert _cfg_rows(computer) == ["cfg:local_runtime.models_max", "cfg:local_runtime.port"]
+    assert _ask(routes, "POST", "server", {"action": "start"}) == refusal and computer.lifecycle == ["stop recorded"]
+    # An engine name of 200,000 characters is a changed setting like any other, and is refused in step.
+    _as_the_sandbox(computer, "port: 18999", "backend: " + "x" * 200_000)
+    assert _within(5, lambda: _ask(routes, "POST", "runtime/install", {"backend": None})) == refusal
+    assert computer.installs == []
+
+
+def test_a_refusal_of_hermes_that_quotes_a_setting_comes_back_cut(computer):
+    """Where no review is open the setting reaches Hermes's handler, which refuses an engine name it does not
+    know and quotes it: 200,000 characters come back as 300, within 5 seconds."""
+    _set_up(computer)
+    computer.backend = computer.real_backend
+    _write(computer.home / "config.yaml", "local_runtime:\n  enabled: true\n  backend: " + "x" * 200_000 + "\n")
+    status, payload, _ = _within(5, lambda: _ask(computer.routes, "POST", "runtime/install", {"backend": None}))
+    assert status == 400 and payload["detail"].startswith("unknown backend xxx") and len(payload["detail"]) == 300
+    assert computer.installs == []
 
 
 def test_every_path_of_the_page_stays_on_this_computer(computer):
@@ -286,8 +448,11 @@ def test_only_a_request_with_the_launchers_token_is_answered(computer, monkeypat
                                           + [("GET", f"{PREFIX}/status", ("X-Hermes-Session-Token: inner",))])
     assert all(line.startswith("HTTP/1.1 401") for line in lines) and len(lines) == 19
     assert asked == [] and computer.asked == [] and computer.changed == [] and passed_on == []
+    assert computer.installs == [] and computer.lifecycle == [] and computer.router == []
     lines, passed_on = _through_the_proxy(computer.routes, [(m, p, (token,)) for m, p in everything])
-    assert [line.split()[1] for line in lines] == ["200", "200", "200", "200", "404", "200", "200"] + ["409"] * 11
+    # Each request carries an empty JSON object: a route that needs a field of its own answers 422 for it.
+    assert [line.split()[1] for line in lines] == ["200", "200", "200", "200", "404", "200", "200"] + [
+        "200", "409", "422", "422", "409", "409", "422", "422", "409", "409", "409"]
     assert asked == ["status"] and passed_on == []  # answered here, never by the backend in the sandbox
     lines, passed_on = _through_the_proxy(computer.routes, [("GET", f"{PREFIX}/status?profile=other", (token,))])
     assert lines[0].startswith("HTTP/1.1 403") and asked == ["status"] and passed_on == []

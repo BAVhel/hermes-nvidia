@@ -256,6 +256,31 @@ The launcher looks at the local model server every 5 seconds. A message sent aft
 stopped and before that look stays without a reply while Hermes in the sandbox retries the
 server's address. Stop the reply and send the message again.
 
+### Local Models page: add, delete and choose a model with the sandbox off
+
+While the sandbox is on, the Local Models page does not download, add or delete a model, and it
+does not choose a model for the profile. Each of these controls says to turn the sandbox off first.
+Hermes restarts the model server after such a change from the process that made it. Where another
+Hermes process runs the server, that would start a second server.
+
+### Local Models page: a download started before the switch is not shown
+
+While the sandbox is on, the Local Models page lists the installs that the launcher runs. A download
+or an install that Hermes started before you turned the sandbox on keeps running and is not listed.
+The model appears in the list once its download is complete.
+
+### A model server started while the sandbox is on stops at the switch-off
+
+A server you start on the Local Models page while the sandbox is on belongs to the launcher. It
+stops when you turn the sandbox off, and an engine install that still runs ends there.
+Start the server or the install again on the Local Models page.
+
+### The Local Models page cannot stop a server another Hermes process runs
+
+While the sandbox is on, the page's switch does not stop a server that another Hermes process
+started. It answers "Another Hermes process owns this server, or its ownership could not be
+verified". Turn the sandbox off for this profile, then stop the server.
+
 ## Sign-ins
 
 ### Sign in with the sandbox off

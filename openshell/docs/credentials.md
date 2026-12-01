@@ -73,7 +73,7 @@ The sandbox cannot reach that address or see the server's state, so the sandbox'
 the address it can reach.
 
 - At every sandbox start the launcher reads the server's address and key on this computer.
-  It never starts or stops the server.
+  It starts or stops the server only when you ask for it on the Local Models page.
 - The sandbox's own settings name that address. The profile's `config.yaml` is not changed.
 - The server's key stays on this computer. The sandbox gets a placeholder that is valid at the
   server's address only.
@@ -83,8 +83,21 @@ While the sandbox is on, Hermes's Local Models page still shows this computer: t
 the downloaded models, the server and what it has loaded. The launcher answers the page on this
 computer, because a sandbox sees none of these.
 
-The page's controls change nothing while the sandbox is on. Each one answers "Turn the sandbox off
-for this profile to change local models here."
+| On the Local Models page | While the sandbox is on |
+|---|---|
+| Start or stop the server, unload a model, install or update the engine | Done on this computer |
+| Download, add or delete a model | "Turn the sandbox off for this profile to download, add or delete a model." |
+| Choose a model for the profile | "Turn the sandbox off for this profile to choose a local model here." |
+| "Set up for me" | "Turn the sandbox off for this profile to set up local models." |
+
+A server started from the page while the sandbox is on belongs to the launcher. It stops when you
+turn the sandbox off. The page stops a server only when the launcher started it, or when the
+process that started it is gone.
+
+The engine and the server are set up from the `local_runtime` settings of the profile's
+`config.yaml`. If the sandbox changed one of them, starting the server and installing the engine
+answer "The sandbox changed this profile's local model settings. Turn the sandbox off for this
+profile and review the changes first."
 
 While the sandbox is on, the launcher looks at the server every 5 seconds.
 

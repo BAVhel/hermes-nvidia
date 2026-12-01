@@ -644,7 +644,7 @@ def loopback_model_override(request: LaunchRequest, server: Optional[dict] = Non
 # Hermes inside finds no server. The launcher asks Hermes's reader on this computer and hands the sandbox the
 # answer: the address as a ``providers`` entry of the managed scope under the name the profile uses, and the
 # server's key as every key is handed in (a placeholder in ``LOCAL_SERVER_KEY_ENV``, valid at that one address).
-# The launcher only reads the server's state: it never starts, stops or restarts the server.
+# The driver only reads the server's state: starting and stopping it is the user's, on the Local Models page.
 # What a running sandbox knows of the server (what its start found, its state since, the lock of its managed
 # config) is kept on the driver that runs it (``CredentialSinkMixin``), and whoever reports it asks that driver.
 # None of it is kept in this module: code that runs for a long time can meet a second copy of a module (a plugin
