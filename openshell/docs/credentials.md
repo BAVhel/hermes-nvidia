@@ -25,7 +25,8 @@ A key gets a placeholder when the profile has an address for it:
 
 - the model, the fallback models, an auxiliary model with a provider of its own, and the saved
   endpoints, as they were at switch-on;
-- every key of a provider Hermes knows, at that provider's own address.
+- every key of a provider on Hermes's built-in provider list, and a Gemini key, at that
+  provider's own address.
   Another model of that provider then works when you choose it inside.
 
 A key of a web search service whose address Hermes itself states (Tavily, Keenable, Perplexity,
