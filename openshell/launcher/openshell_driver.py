@@ -561,14 +561,15 @@ def plan_mounts(request: LaunchRequest, masks: dict, runtime: Optional[HostRunti
 
 # -- credentials -> providers ------------------------------------------------------------------------
 
-def model_override(request: LaunchRequest) -> dict:
+def model_override(request: LaunchRequest, server: Optional[dict] = None) -> dict:
     """What the sandbox's managed scope says about the profile's model servers on this computer ({} for none).
+    *server*: Hermes's own model server as this sandbox's start found it (``local_server``), None for none.
 
     Inside the sandbox a model server on host loopback is ``host.openshell.internal`` (the provider's endpoint);
     the profile keeps its own URL, so the switch turned off changes nothing, and the sandbox's managed scope
     overrides it. Without this the sandboxed backend dials its own loopback and every model call fails with a
     connection error. Hermes's own model server has no URL in the profile: it gets one ``providers`` entry per
-    name the pinned model entries use for it (``local_server_override``), with the address this start found.
+    name the pinned model entries use for it (``local_server_override``), with the address of *server*.
     For such a profile the scope also says that Hermes inside starts no model server of its own
     (``local_runtime.enabled``): nothing in a sandbox can start one, and with the setting on Hermes waits for
     one before it says that the server is off."""
@@ -585,23 +586,26 @@ def model_override(request: LaunchRequest) -> dict:
     pin = getattr(request, "pins", None)
     if local_server_names(pin)[0]:
         override["local_runtime"] = {"enabled": False}
-    override.update(local_server_override(pin, local_server_of(request)))
+    override.update(local_server_override(pin, server))
     return override
 
 
-def loopback_model_override(request: LaunchRequest) -> dict:
+def loopback_model_override(request: LaunchRequest, server: Optional[dict] = None, lock=None) -> dict:
     """``model_override`` written into the sandbox's managed scope (``HERMES_MANAGED_DIR``, written by the
-    supervisor). Returns the override written ({} if none)."""
+    supervisor). *lock*: held for the read and the write (a driver passes the one it holds for its sandbox's
+    managed config). Returns the override written ({} if none)."""
     managed = (request.env or {}).get("HERMES_MANAGED_DIR")
-    override = model_override(request) if managed else {}
+    override = model_override(request, server) if managed else {}
     if not override:
         return {}
+    import contextlib
+
     import hermes_yaml
 
     from .managed import _merge
 
     target = Path(managed) / "config.yaml"
-    with managed_lock:
+    with lock if lock is not None else contextlib.nullcontext():
         current = (hermes_yaml.safe_load(target.read_text(encoding="utf-8")) or {}) if target.is_file() else {}
         target.write_text(hermes_yaml.safe_dump(_merge(current, override), sort_keys=False), encoding="utf-8")
     return override
@@ -614,6 +618,11 @@ def loopback_model_override(request: LaunchRequest) -> dict:
 # answer: the address as a ``providers`` entry of the managed scope under the name the profile uses, and the
 # server's key as every key is handed in (a placeholder in ``LOCAL_SERVER_KEY_ENV``, valid at that one address).
 # The launcher only reads the server's state: it never starts, stops or restarts the server.
+# What a running sandbox knows of the server (what its start found, its state since, the lock of its managed
+# config) is kept on the driver that runs it (``CredentialSinkMixin``), and whoever reports it asks that driver.
+# None of it is kept in this module: code that runs for a long time can meet a second copy of a module (a plugin
+# loader takes a plugin's modules out of ``sys.modules`` before it loads the plugin again), and a value kept in a
+# module would then be written in one copy and read in the other.
 LOCAL_SERVER_NAMES = ("llamacpp", "llama.cpp", "llama-cpp")
 LOCAL_SERVER_KEY_ENV = "HERMES_LOCAL_MODEL_KEY"
 LOCAL_SERVER_LABEL = "Local models"
@@ -630,12 +639,7 @@ LOCAL_SERVER_LOOK = 5.0
 SERVING, STOPPED, OFF_AT_START, NEEDS_RESTART = "serving", "stopped", "off", "restart"
 OVER_LIMIT = "_limit"
 _SAVED_ENDPOINT = "Saved endpoint "
-_LOOK = object()  # in place of a server: "ask Hermes now"
-_resolved: Optional[tuple] = None  # (launch request, the server its start found)
-# One writer of a sandbox's managed config at a time: a start that merges its override in, or a look at the
-# server. Each reads the file and writes it whole, so one that ran between the other's two steps would be undone.
-managed_lock = threading.Lock()
-_local_states: dict = {}  # profile home -> the server's state for the sandbox this launcher runs
+_LOOK = object()  # in place of a server: "ask Hermes now" (only ever a default of this module's own functions)
 
 
 def local_server() -> Optional[dict]:
@@ -735,25 +739,6 @@ def local_server_override(pin: Optional[dict], server: Optional[dict]) -> dict:
     return {"providers": {name: dict(block) for name in names}}
 
 
-def local_server_of(request: LaunchRequest) -> Optional[dict]:
-    """Hermes's own model server as the start of *request* found it: asked once per start, and only when a
-    pinned entry names it, so the managed scope, the key's provider and the launcher's rules of one sandbox all
-    come from one answer."""
-    global _resolved
-    if _resolved is None or _resolved[0] is not request:
-        names = local_server_names(getattr(request, "pins", None))[0]
-        _resolved = (request, local_server() if names else None)
-    return _resolved[1]
-
-
-def local_server_state(home) -> Optional[str]:
-    """The state of Hermes's own model server for the sandbox this launcher runs for the profile at *home*
-    (``SERVING``, ``STOPPED``, ``OFF_AT_START`` or ``NEEDS_RESTART``, the last two with ``OVER_LIMIT`` at their
-    end while the launcher restarts no sandbox for the server); None when this process runs no sandbox whose
-    pinned entries name the server."""
-    return _local_states.get(str(home))
-
-
 def local_server_note(since: float) -> dict:
     """Why the sandbox restarts when it does so for Hermes's own model server: the supervisor's restart note,
     which the status carries as ``restarting`` and the page shows as its line."""
@@ -768,14 +753,16 @@ def managed_config_path(request: LaunchRequest) -> Path:
     return (Path(managed) if managed else Path(request.config_dir) / "managed") / "config.yaml"
 
 
-def set_local_server_entries(path: Path, names, entries: dict, still=None) -> bool:
+def set_local_server_entries(path: Path, names, entries: dict, lock, still=None) -> bool:
     """Make the ``providers`` entries of *names* in the managed config at *path* equal to *entries* (a name
     without one is taken out), leaving everything else as it is. The file is replaced in one step, so Hermes
-    inside reads the config before the change or after it. *still*: asked right before the write; a False
-    answer (the sandbox this is for has ended) leaves the file alone. Returns whether the file was written."""
+    inside reads the config before the change or after it. *lock*: the one the sandbox's driver holds for this
+    file, held for the read and the write (a start reads the file and writes it whole too). *still*: asked
+    right before the write; a False answer (the sandbox this is for has ended) leaves the file alone. Returns
+    whether the file was written."""
     import hermes_yaml
 
-    with managed_lock:
+    with lock:
         try:
             doc = hermes_yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except (OSError, ValueError):
@@ -1380,6 +1367,17 @@ class CredentialSinkMixin:
         # A value update comes from another thread than a sandbox start (the sign-in schedule has its own):
         # one of them at a time, so no update falls between a start reading the values and binding them.
         self._sink_lock = threading.RLock()
+        # Hermes's own model server for the sandbox this driver runs: what the start found of it (``_served``,
+        # asked once per launch request: ``_found``), the entries that name it and the request they are for
+        # (``_local``), and its state since (``_local_state``). Read through ``local_server_state``.
+        self._served: Optional[dict] = None
+        self._found: Optional[tuple] = None
+        self._local: Optional[dict] = None
+        self._local_state: Optional[str] = None
+        # One writer of this sandbox's managed config at a time: its start, which merges the override in, or a
+        # look at the server. Each reads the file and writes it whole, so one that ran between the other's two
+        # steps would be undone.
+        self._managed_lock = threading.Lock()
 
     # -- CredentialSink ------------------------------------------------------------------------
     def declare(self, decl: CredentialDecl, value: str, expires_at: Optional[float] = None, *, own: bool = False) -> str:
@@ -1482,14 +1480,39 @@ class CredentialSinkMixin:
         return local_models(getattr(request, "pins", None), opened, getattr(self, "_served", None))
 
     # -- Hermes's own model server while the sandbox runs ----------------------------------------
+    def _served_for(self, request: LaunchRequest) -> Optional[dict]:
+        """Hermes's own model server as the start of *request* found it: asked once per launch request, and
+        only when a pinned entry names it, so the managed scope, the key's provider and the launcher's rules of
+        one sandbox all come from one answer."""
+        found = getattr(self, "_found", None)
+        if found is None or found[0] is not request:
+            names = local_server_names(getattr(request, "pins", None))[0]
+            found = self._found = (request, local_server() if names else None)
+        return found[1]
+
+    def _model_override(self, request: LaunchRequest) -> dict:
+        """``model_override`` for the start of *request*, with the server that start found."""
+        return model_override(request, self._served_for(request))
+
     def _note_local_server(self, request: LaunchRequest, local: Optional[dict]) -> None:
         """At a sandbox start: what the start found of Hermes's own model server, for the looks that follow
         (``follow_local_server``). A profile whose pinned entries do not name the server gets none."""
         self._local = None if local is None else {"request": request, "names": list(local["names"])}
-        if local is None:
-            _local_states.pop(str(request.home), None)
-        else:
-            _local_states[str(request.home)] = SERVING if self._served is not None else OFF_AT_START
+        self._local_state = None if local is None else SERVING if self._served is not None else OFF_AT_START
+
+    def local_server_state(self) -> Optional[dict]:
+        """Hermes's own model server for the sandbox this driver runs, for whoever reports it (the supervisor's
+        provider rows, the page's Network list): ``{"state", "url"}``. ``state`` is ``SERVING``, ``STOPPED``,
+        ``OFF_AT_START`` or ``NEEDS_RESTART``, the last two with ``OVER_LIMIT`` at their end while the launcher
+        restarts no sandbox for the server. ``url`` is the address this sandbox started with, as Hermes on this
+        computer dials it; None for a sandbox that started without a server. None when no sandbox runs, and
+        for one whose pinned entries do not name the server."""
+        request, held = getattr(self, "_request", None), getattr(self, "_local", None)
+        state = getattr(self, "_local_state", None)
+        if request is None or held is None or held["request"] is not request or state is None:
+            return None
+        served = getattr(self, "_served", None)
+        return {"state": state, "url": served["url"] if served else None}
 
     def follow_local_server(self, restarts: bool = True) -> Optional[str]:
         """One look at Hermes's own model server for the sandbox that runs (the supervisor makes one every
@@ -1514,11 +1537,11 @@ class CredentialSinkMixin:
         else:
             state = (OFF_AT_START if now is None else NEEDS_RESTART) + ("" if restarts else OVER_LIMIT)
         entries = local_server_override(request.pins, started).get("providers", {}) if state == SERVING else {}
-        if set_local_server_entries(managed_config_path(request), held["names"], entries,
+        if set_local_server_entries(managed_config_path(request), held["names"], entries, self._managed_lock,
                                     lambda: getattr(self, "_request", None) is request):
             self._note(f"local model server {state}: the managed scope "
                        + ("names it again" if entries else "names no address for it"))
-        _local_states[str(request.home)] = state
+        self._local_state = state
         return state
 
     def _register_providers(self, request: LaunchRequest) -> list[dict]:
@@ -1528,7 +1551,7 @@ class CredentialSinkMixin:
             return self._register_providers_locked(request)
 
     def _register_providers_locked(self, request: LaunchRequest) -> list[dict]:
-        self._served = local_server_of(request)
+        self._served = self._served_for(request)
         found = discover_routes(request.home, request.secrets, request.pins, self._served)
         self._note_local_server(request, found.local)
         self._changed, notes = found.changed, list(found.notes)
@@ -2631,7 +2654,7 @@ class OpenShellDriver(CredentialSinkMixin, SandboxDriver):
         # Website rules and model keys are usable by Hermes's interpreter (and, through OpenShell's
         # ancestor match, by what it starts); the executable is the resolved store Python.
         self._binaries = tuple(self.cfg.binaries) or (str(runtime.real_python),)
-        self._model_overrides = loopback_model_override(request)
+        self._model_overrides = loopback_model_override(request, self._served_for(request), self._managed_lock)
         self._network_settings = sandbox_network_settings(request)
         self._hold(request)
         self._plan = plan_mounts(request, ensure_masks(Path(request.config_dir)), runtime)

@@ -49,10 +49,12 @@ def saved_policy(spec: dict) -> dict:
 
 
 def config_payload(layout: ProfileLayout, spec: dict, capabilities: dict, *, sandboxed: bool,
-                   restart_required: bool, resolve: Optional[Resolver] = None, opened=()) -> dict:
+                   restart_required: bool, resolve: Optional[Resolver] = None, opened=(),
+                   local_server: Optional[dict] = None) -> dict:
     """*opened*: every address a sign-in or a key keeps open in the sandbox that runs (the launcher's
     ``Supervisor.opened_hosts``); the page lists and counts them with the destinations the launcher keeps open by
-    itself (``builtin``)."""
+    itself (``builtin``). *local_server*: Hermes's own model server for the sandbox that runs, as the launcher
+    that runs it says (``Supervisor.local_server_state``); None where no sandbox runs."""
     policy = saved_policy(spec)
     payload = {
         "profile": layout.name,
@@ -65,7 +67,7 @@ def config_payload(layout: ProfileLayout, spec: dict, capabilities: dict, *, san
         "builtin": usage_data.destinations(layout.home),
         "opened": [dict(row) for row in opened if isinstance(row, dict)],
         "endpoints": model_endpoints(layout, policy["network"], capabilities, resolve or cached_resolve,
-                                     sandboxed=sandboxed),
+                                     sandboxed=sandboxed, local_server=local_server),
         "capabilities": capabilities,
         "restart_required": restart_required,
     }
@@ -85,17 +87,22 @@ def key_rows(env_rows: dict) -> list[dict]:
 # -- model provider endpoints ---------------------------------------------------------------------
 
 def model_endpoints(layout: ProfileLayout, network: dict, capabilities: dict, resolve: Resolver, *,
-                    sandboxed: bool = False) -> list[dict]:
+                    sandboxed: bool = False, local_server: Optional[dict] = None) -> list[dict]:
     """The Network list's rows for the model addresses the profile's config names, each with whether the sandbox
     can open it. While the profile is *sandboxed*, an address on this computer counts only when it is pinned:
     the drivers open the addresses the profile had at switch-on, never one written into the config since.
 
     An entry that names Hermes's own model server (the Local Models option) has no address in the config: its
-    row shows the address the server runs at now, and there is no row while no server runs (the Providers
-    section says so). While the profile is *sandboxed* the row is allowed only while the sandbox reaches the
-    server (``openshell_driver.local_server_state``)."""
-    from .openshell_driver import SERVING, local_server, local_server_names, local_server_state
+    row shows the address the server runs at now. While the profile is *sandboxed*, *local_server* is what the
+    launcher that runs the sandbox says of the server (``{"state", "url"}``, the driver's
+    ``local_server_state``; the caller holds the launcher and hands it in, it is never looked up here): the row
+    is allowed only while that sandbox reaches the server, and a server that stopped keeps its row, blocked, at
+    the address the sandbox started with. With no server and no such address there is no row (the Providers
+    section says why)."""
+    from .openshell_driver import local_server as server_now
+    from .openshell_driver import local_server_names
 
+    held = local_server if isinstance(local_server, dict) and sandboxed else {}
     out = []
     pinned = _pinned_local_ports(layout) if sandboxed else None
     config = _read_config(layout)
@@ -110,14 +117,17 @@ def model_endpoints(layout: ProfileLayout, network: dict, capabilities: dict, re
                 from . import pins
 
                 names = local_server_names({"models": pins.model_entries(config)})[0]
-                server = local_server() if names else None
+                server = server_now() if names else None
             provider = entry.get("provider")
-            if server is None or not isinstance(provider, str) or provider.strip().lower() not in names:
+            if not isinstance(provider, str) or provider.strip().lower() not in names:
                 continue
-            url, local = server["url"], True
+            url = server["url"] if server is not None else held.get("url")
+            if not isinstance(url, str) or not url:
+                continue
+            local = True
         reach, via = endpoint_reach(url, network, capabilities, resolve, keyless=_takes_no_key(entry),
                                     pinned=pinned is None or _local_port(url) in pinned)
-        if local and sandboxed and local_server_state(layout.home) not in (None, SERVING):
+        if local and local_server_reason(held.get("state")):
             reach, via = "blocked", None
         row = {"label": label, "provider": str(entry.get("provider") or ""), "url": url, "reach": reach, "via": via}
         if row not in out:
@@ -801,9 +811,9 @@ def local_server_row(labels, reason: str) -> dict:
 
 
 def local_server_reason(state) -> str:
-    """The sentence's reason for a state of Hermes's own model server while the sandbox is on
-    (``openshell_driver.local_server_state``); "" for a server the sandbox reaches and for no state."""
-    return _LOCAL_WHILE_ON.get(str(state or ""), "")
+    """The sentence's reason for a state of Hermes's own model server while the sandbox is on (the ``state``
+    of the driver's ``local_server_state``); "" for a server the sandbox reaches and for no state."""
+    return _LOCAL_WHILE_ON.get(state if isinstance(state, str) else "", "")
 
 
 _tool_uses: dict[str, dict] = {}  # profile home -> {category id: [address]}, as the last provider read found it

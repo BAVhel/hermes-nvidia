@@ -96,12 +96,14 @@ def sign_in_facts(row: dict, used_by: Iterable[str] = ()) -> dict:
 
 
 def live_rows(layout, sign_ins: Optional[list], keys: Optional[list] = None, changed: Optional[list] = None,
-              routes: Optional[list] = None) -> list[dict]:
+              routes: Optional[list] = None, local_server: Optional[dict] = None) -> list[dict]:
     """The rows while the sandbox is on. *sign_ins*: the sign-in engine's rows as its schedule stands
     (``SignIns.status``). *keys*: the key rows of this sandbox's start (``settings_view.key_rows_of`` with
     facts). *changed*: the keys withheld because the model's address was changed inside. *routes*: the sign-in
     report made at the start (``signins.report`` over the launcher's copy), which says what each model route
-    uses and names the providers that cannot work in a sandbox.
+    uses and names the providers that cannot work in a sandbox. *local_server*: Hermes's own model server for
+    the sandbox that runs, as the driver that runs it says (its ``local_server_state``); the caller holds that
+    driver and hands the answer in, so it is never looked up from here.
 
     Every row is worded by ``settings_view.page_rows``, as the page words it, and keeps its facts beside the
     sentence."""
@@ -124,13 +126,12 @@ def live_rows(layout, sign_ins: Optional[list], keys: Optional[list] = None, cha
                  for env in settings_view._registered_envs(str(row.get("provider") or ""))}
     held = {str(item.get("env")) for item in changed or [] if isinstance(item, dict)}
     # Hermes's own model server while this sandbox does not reach it: its row says why, in place of its key's.
-    from . import openshell_driver
-
-    local = settings_view.local_server_reason(openshell_driver.local_server_state(layout.home))
+    local = settings_view.local_server_reason(local_server.get("state") if isinstance(local_server, dict) else None)
     if local:
-        held.add(openshell_driver.LOCAL_SERVER_KEY_ENV)
-        from . import pins
+        # (a name and a reader of the pin on disk: nothing of the running sandbox is read through this import)
+        from . import openshell_driver, pins
 
+        held.add(openshell_driver.LOCAL_SERVER_KEY_ENV)
         labels = openshell_driver.local_server_names(pins.route_pin(layout))[1]
         facts.append({**settings_view.local_server_row(labels, local), "reason": local})
     for row in keys or []:

@@ -391,7 +391,7 @@ def test_linux_a_look_waits_while_a_start_writes_the_managed_scope(tmp_path, mon
             assert _managed(layout)["providers"] == {"llamacpp": ENTRY}
             server.answer = None
             look = threading.Thread(target=_look, args=(sup.driver,), daemon=True)
-            with getattr(OD, "managed_lock", threading.Lock()):
+            with getattr(sup.driver, "_managed_lock", None) or OD.managed_lock:  # the driver's own lock
                 look.start()
                 look.join(0.5)
                 assert look.is_alive() and _managed(layout)["providers"] == {"llamacpp": ENTRY}
@@ -734,6 +734,14 @@ def _network_rows(layout, **kw):
             for row in SV.model_endpoints(layout, DENY, CAPS, lambda host: [], **kw)]
 
 
+async def _launcher_network_rows(sup):
+    """The model rows of the Network list as the launcher answers the page's ``config`` request while on."""
+    target = "/api/plugins/openshell/config"
+    code, payload, _headers = await LD.HostRoutes(sup, lambda: None).match("GET", target)(LD._req(target), b"")
+    assert code == 200
+    return [(row["label"], row["url"], row["reach"], row["via"]) for row in payload["endpoints"]]
+
+
 def test_before_the_switch_the_page_says_whether_the_server_runs(tmp_path, server):
     layout = LD._layout(tmp_path)
     (layout.home / "config.yaml").write_text(DESKTOP, encoding="utf-8")
@@ -757,14 +765,14 @@ def test_while_on_the_network_row_follows_what_the_sandbox_reaches(tmp_path, mon
     async def scenario():
         await sup.start()
         try:
-            assert _network_rows(layout, sandboxed=True) == [("Model", HOST_URL + "/v1", "allowed", "model")]
+            assert await _launcher_network_rows(sup) == [("Model", HOST_URL + "/v1", "allowed", "model")]
             server.answer = (f"http://127.0.0.1:{PORT + 1}", KEY)  # it runs, where this sandbox cannot reach it
             _look(sup.driver)
             moved = f"http://127.0.0.1:{PORT + 1}/v1"
-            assert _network_rows(layout, sandboxed=True) == [("Model", moved, "blocked", None)]
-            server.answer = None
+            assert await _launcher_network_rows(sup) == [("Model", moved, "blocked", None)]
+            server.answer = None  # it stopped: the row stays, blocked, at the address the sandbox started with
             _look(sup.driver)
-            assert _network_rows(layout, sandboxed=True) == []
+            assert await _launcher_network_rows(sup) == [("Model", HOST_URL + "/v1", "blocked", None)]
         finally:
             await sup.stop()
 

@@ -1137,10 +1137,8 @@ class OpenShellWindowsDriver(CredentialSinkMixin, SandboxDriver):
         """Inside, a model on host loopback is ``host.openshell.internal``: the profile keeps its own URL
         (the switch turned off changes nothing) and the sandbox's managed scope overrides it. Hermes's own
         model server, which has no URL in the profile, gets its address there too
-        (``openshell_driver.model_override``)."""
-        from .openshell_driver import managed_lock, model_override
-
-        self._model_overrides = model_override(request)
+        (``openshell_driver.model_override``, with the server this start found)."""
+        self._model_overrides = self._model_override(request)
         if not self._model_overrides:
             return None
         import hermes_yaml
@@ -1151,7 +1149,7 @@ class OpenShellWindowsDriver(CredentialSinkMixin, SandboxDriver):
         if target is None:
             target = write_managed_scope(Path(request.config_dir) / "managed", {})
             env["HERMES_MANAGED_DIR"] = str(target)
-        with managed_lock:  # a look at Hermes's own model server writes this file too
+        with self._managed_lock:  # a look at Hermes's own model server writes this file too
             current = hermes_yaml.safe_load((target / "config.yaml").read_text(encoding="utf-8")) or {} \
                 if (target / "config.yaml").is_file() else {}
             (target / "config.yaml").write_text(hermes_yaml.safe_dump(_merge(current, self._model_overrides),

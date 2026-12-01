@@ -595,6 +595,19 @@ class Supervisor:
         attempt, never a website to ask the user about (cards.py)."""
         return standins.token_hosts(getattr(row, "provider", "") for row in self._declared or [])
 
+    def local_server_state(self) -> Optional[dict]:
+        """Hermes's own model server for the sandbox that runs, as the driver this supervisor holds says
+        (``{"state", "url"}``, the driver's ``local_server_state``): what the provider rows and the page's
+        Network list are made from. None for a driver without such an answer, when no sandbox runs, and for a
+        profile whose pinned model entries do not name the server."""
+        state = getattr(self.driver, "local_server_state", None)
+        try:
+            found = state() if callable(state) else None
+        except Exception:
+            log.debug("the driver's word on the local model server could not be read", exc_info=True)
+            return None
+        return found if isinstance(found, dict) else None
+
     def provider_rows(self) -> list:
         """The profile's providers as the Sandbox page lists them (provider_rows.py): the sign-ins as their
         schedule stands, and, while a sandbox runs, the keys the driver registered for it."""
@@ -606,7 +619,7 @@ class Supervisor:
                 # (a web service's key that waits for its tool category's approval keeps its row: it says so)
                 keys = [row for row in keys if row.get("env") in handed or row.get("reason") == "key_on_approval"]
             return provider_rows.live_rows(self.layout, self._signin_rows, keys, self.endpoint_changed(),
-                                           self._route_rows)
+                                           self._route_rows, self.local_server_state())
         except Exception as exc:
             log.warning("profile %s: the provider rows could not be made: %s", self.layout.name, exc)
             return []

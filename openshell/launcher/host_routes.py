@@ -272,7 +272,7 @@ class HostRoutes:
         sup = self._sup
         payload = await asyncio.to_thread(config_payload, sup.layout, sup.spec, sup.driver.capabilities(),
                                           sandboxed=True, restart_required=sup.restart_required,
-                                          opened=sup.opened_hosts())
+                                          opened=sup.opened_hosts(), local_server=sup.local_server_state())
         return 200, payload, {}
 
     async def _put_folders(self, req: Request, body: bytes):
