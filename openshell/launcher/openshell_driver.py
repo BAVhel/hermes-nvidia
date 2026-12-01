@@ -1054,25 +1054,15 @@ def credential_routes(home: Optional[Path], secrets: dict, pin: Optional[dict] =
 
 
 def registered_keys(secrets: dict) -> list[tuple[str, str, str, dict]]:
-    """(label, variable, address, model entry) for every key in *secrets* that one of Hermes's built-in
-    providers registers together with an address. Read as registered, never as a provider plugin in a profile's
-    home overrides it."""
+    """(label, variable, address, model entry) for every key in *secrets* that a provider Hermes itself
+    registers takes at an address of its own (``_hermes_rows``)."""
     out: list = []
-    try:
-        from hermes_cli import auth
-    except ImportError:
-        auth = None
-    registry = getattr(auth, "PROVIDER_REGISTRY", None)
-    builtin = getattr(auth, "BUILTIN_PROVIDER_IDS", None)
-    if isinstance(registry, dict):
-        for provider in [p for p in dict.keys(registry) if builtin is None or p in builtin]:
-            row = dict.get(registry, provider)
-            url = str(getattr(row, "inference_base_url", "") or "")
-            if getattr(row, "auth_type", "") != "api_key" or not url:
-                continue
-            for env in getattr(row, "api_key_env_vars", ()) or ():
-                if secrets.get(env):
-                    out.append((str(getattr(row, "name", "") or provider), env, url, {"provider": provider}))
+    for provider, (name, kind, envs, url) in _hermes_rows().items():
+        if kind != "api_key" or not url:
+            continue
+        for env in envs:
+            if secrets.get(env):
+                out.append((name, env, url, {"provider": provider}))
     if secrets.get("OPENROUTER_API_KEY"):
         try:
             from hermes_constants import OPENROUTER_BASE_URL
@@ -1082,22 +1072,76 @@ def registered_keys(secrets: dict) -> list[tuple[str, str, str, dict]]:
     return out
 
 
-def _own_provider(entry: dict, env: str, host: str, port: int) -> bool:
-    """Whether *env* is one of the entry's provider's own keys and (host, port) that provider's registered
-    address. Only Hermes's built-in providers count, read as registered: a provider plugin in the profile's
-    home overrides rows for that home, and the home is not what decides this."""
-    provider = str(entry.get("provider") or "")
-    envs, url = (), ""
+# The providers Hermes registers from a provider plugin it ships where its built-in table holds no row for
+# them. Such a row is read from the shipped plugin's own profile. Every other provider plugin Hermes ships
+# stays out: a profile is free to name a variable of general use or an address taken from the environment.
+SHIPPED_PLUGIN_PROVIDERS = ("gemini",)
+# The rows read from the plugins Hermes ships, by the function that listed them. They are read once: the
+# plugins do not change while Hermes runs, and listing them imports every one.
+_SHIPPED_ROWS: dict = {}
+
+
+def _hermes_rows() -> dict[str, tuple[str, str, tuple, str]]:
+    """``provider -> (name, auth type, key variables, address)`` for every provider Hermes itself registers:
+    the rows of its built-in table and, for a provider in ``SHIPPED_PLUGIN_PROVIDERS`` that the table does not
+    hold, the profile of the provider plugin Hermes ships. Read as registered, never as a provider plugin in a
+    profile's home overrides it: the sandbox can write that home, and the home is not what decides this."""
+    rows: dict = {}
     try:
         from hermes_cli import auth
     except ImportError:
         auth = None
     registry = getattr(auth, "PROVIDER_REGISTRY", None)
     builtin = getattr(auth, "BUILTIN_PROVIDER_IDS", None)
-    if provider and isinstance(registry, dict) and (builtin is None or provider in builtin):
-        row = dict.get(registry, provider)
-        envs = tuple(getattr(row, "api_key_env_vars", ()) or ())
-        url = str(getattr(row, "inference_base_url", "") or "")
+    if isinstance(registry, dict):
+        for provider in [p for p in dict.keys(registry) if builtin is None or p in builtin]:
+            row = dict.get(registry, provider)
+            rows[provider] = (str(getattr(row, "name", "") or provider), str(getattr(row, "auth_type", "") or ""),
+                              tuple(getattr(row, "api_key_env_vars", ()) or ()),
+                              str(getattr(row, "inference_base_url", "") or ""))
+    if any(provider not in rows for provider in SHIPPED_PLUGIN_PROVIDERS):
+        for provider, row in _shipped_rows().items():
+            rows.setdefault(provider, row)
+    return rows
+
+
+def _shipped_rows() -> dict[str, tuple[str, str, tuple, str]]:
+    """The providers in ``SHIPPED_PLUGIN_PROVIDERS`` as the provider plugins Hermes ships declare them, in the
+    shape of ``_hermes_rows``. Hermes builds the registry row of such a provider from its profile's display
+    name, auth type, address and the variables that hold no address; this reads the same fields. Empty for a
+    Hermes that ships no plugin for them, and when the plugins cannot be listed."""
+    try:
+        from providers import bundled_profiles
+    except ImportError:
+        return {}
+    rows = _SHIPPED_ROWS.get(bundled_profiles)
+    if rows is None:
+        try:
+            profiles = list(bundled_profiles())
+        except Exception:  # plugins that cannot be listed lend no address
+            return {}
+        rows = {}
+        for profile in profiles:
+            provider = str(getattr(profile, "name", "") or "")
+            if provider in SHIPPED_PLUGIN_PROVIDERS:
+                kind = str(getattr(profile, "registry_auth_type", "") or getattr(profile, "auth_type", "") or "")
+                envs = tuple(str(env) for env in getattr(profile, "env_vars", ()) or ())
+                rows[provider] = (str(getattr(profile, "display_name", "") or provider), kind,
+                                  tuple(env for env in envs if not env.endswith("_URL")),
+                                  str(getattr(profile, "base_url", "") or ""))
+        _SHIPPED_ROWS.clear()
+        _SHIPPED_ROWS[bundled_profiles] = rows
+    return rows
+
+
+def _own_provider(entry: dict, env: str, host: str, port: int) -> bool:
+    """Whether *env* is one of the entry's provider's own keys and (host, port) that provider's registered
+    address. Only the providers Hermes itself registers count, read as registered (``_hermes_rows``): a
+    provider plugin in the profile's home overrides rows for that home, and the home is not what decides this."""
+    provider = str(entry.get("provider") or "")
+    _name, kind, envs, url = _hermes_rows().get(provider) or ("", "", (), "")
+    if kind != "api_key":
+        envs, url = (), ""
     if not url and provider == "openrouter":
         try:
             from hermes_constants import OPENROUTER_BASE_URL
@@ -1159,15 +1203,15 @@ def placement_text(placement: str, name: Optional[str] = None) -> str:
 
 
 def _gemini_native(url: str) -> bool:
-    try:
-        from agent.gemini_native_adapter import is_native_gemini_base_url
-    except ImportError:
-        text = str(url or "").strip().rstrip("/").lower()
-        return "generativelanguage.googleapis.com" in text and not text.endswith("/openai")
-    try:
-        return bool(is_native_gemini_base_url(url))
-    except Exception:
+    """Whether Hermes speaks Google's own API at *url*: Google AI Studio or Vertex AI in express mode, and not
+    the OpenAI-compatible surface of either (a path that ends in ``/openai``, an ``/endpoints/`` path on Vertex
+    AI). This is the rule of Hermes's ``is_native_gemini_base_url``, read from the address alone: Hermes keeps
+    that function in a module whose name differs from one Hermes to the next."""
+    text = str(url or "").strip().rstrip("/").lower()
+    if text.endswith("/openai"):
         return False
+    return "generativelanguage.googleapis.com" in text or \
+        ("aiplatform.googleapis.com" in text and "/endpoints/" not in text)
 
 
 def _api_mode(entry: dict, provider: str, url: str) -> str:

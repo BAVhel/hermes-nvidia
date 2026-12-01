@@ -100,8 +100,8 @@ def test_every_model_route_of_the_profile_is_read_from_the_pin_with_its_place_on
     native = "http://host.openshell.internal:18603/generativelanguage.googleapis.com/v1beta"
     assert OD.wire_placement({"provider": "custom"}, native, "k") == ("bearer", None, False)
     assert OD.wire_placement({"provider": "google"}, native, "k") == ("header", "x-goog-api-key", False)
-    names = pytest.importorskip("agent.auxiliary_client")._GEMINI_NATIVE_PROVIDER_NAMES
-    assert set(OD._GEMINI_NAMES) == set(names)  # the names Hermes itself goes by
+    shipped = [p for p in pytest.importorskip("providers").bundled_profiles() if p.name == "gemini"]
+    assert [set(OD._GEMINI_NAMES)] == [{p.name, *p.aliases} for p in shipped]  # the names Hermes itself goes by
     assert routes["AUX_KEY"]["label"] == "Auxiliary model (title_generation)"
     assert _where(routes["SAVED_KEY"]) == (GW, 18604, "bearer", None) and routes["SAVED_KEY"]["label"] == "Saved endpoint mine"
     assert found.changed == [] and found.withheld == ["UNUSED_TOKEN"] and found.notes == []
