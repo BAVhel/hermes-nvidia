@@ -183,8 +183,13 @@ A single line longer than that is not read.
 
 ### Windows: a program that connects without the proxy
 
-A program that connects directly, without the sandbox's proxy, is refused and leaves no record.
-No card can come for it.
+A program that connects directly to an address outside this computer, without the sandbox's proxy,
+is refused and leaves no record. No card can come for it.
+
+A program that connects directly to one of this computer's own addresses (`127.0.0.1`, `localhost`,
+`::1`) reaches the service that listens there, and the connection leaves no record.
+[Security](security.md#services-on-this-computer-windows) says what follows for the services on
+this computer. A Linux sandbox has its own loopback addresses, so such a connection stays inside it.
 
 ## Folders
 

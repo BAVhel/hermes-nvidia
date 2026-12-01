@@ -69,8 +69,10 @@ The Sandbox page's "Network" section shows the model's address with "Allowed".
 
 A model chosen on Hermes's Local Models page runs on Hermes's own model server on this computer.
 The profile's `config.yaml` can name the server's address on this computer (`127.0.0.1` and a port).
-The sandbox cannot reach that address or see the server's state, so the sandbox's own settings name
-the address it can reach.
+
+A request the sandbox sends to that address does not pass OpenShell's proxy, which puts the server's
+key in place of the placeholder, and the sandbox cannot see the server's state. So the sandbox's own
+settings name an address that passes the proxy: `host.openshell.internal` and the server's port.
 
 - At every sandbox start the launcher reads the server's address and key on this computer.
   It starts or stops the server only when you ask for it on the Local Models page.
