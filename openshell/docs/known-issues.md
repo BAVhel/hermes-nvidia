@@ -389,6 +389,16 @@ each, and a setting or a variable saved in that instant is lost in the same way.
 Reminders are edited under Hermes's own lock for `cron/jobs.json`. The same instant exists for them
 only when another command holds that lock for more than five seconds.
 
+### A next run that moved within one step of its schedule
+
+The review reads the next run of a cron job against its schedule. A next run later than the recorded
+one is a row only when it lies past the next time the schedule gives from now. Up to that time the
+review cannot tell the sandbox's move from the scheduler's own.
+
+On a calendar schedule the review allows two more hours, for a zone that moves its clock.
+A job that Hermes holds back while a provider's usage limit is reached can be listed with
+"changed (next_run_at)". Keep it, or revert it: the next run then follows the schedule again.
+
 ### A sandboxed agent can turn usage sharing on
 
 A sandboxed agent can edit its own profile's `config.yaml` and so turn usage sharing on.

@@ -71,6 +71,9 @@ Revert puts those back. A job that was removed comes back, and so does a removed
 Runs that happened while the sandbox was on stay counted. They are not a change, and neither is a
 next run that the scheduler moved along the schedule.
 
+A next run that the scheduler cannot have set is a row, and Revert puts the recorded one back.
+That holds for a job that runs once, for one on a calendar schedule and for one at an interval.
+
 The settings under these keys can differ without a row. They change how Hermes looks, its
 limits and its housekeeping:
 

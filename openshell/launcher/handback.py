@@ -45,6 +45,7 @@ Limits, on purpose: the listing is bounded (``MAX_ENTRIES`` for each watched fol
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -129,7 +130,13 @@ JOB_FIELDS = (*_JOB_FIELDS_V1[:-1], "schedule_display", "name", "timezone", "gra
               "origin", "attach_to_session", "wrap_response", "reasoning_effort", "manual_run_prompt", "repeat",
               "next_run_at", "enabled")
 _NEXT_RUN_SLACK = timedelta(minutes=5)  # how far past its interval a next run still reads as the scheduler's
+# A calendar schedule is read on a clock with one offset from UTC, the recorded next run's. A zone moves its
+# clock by this much for daylight saving, so a next run that far past the schedule's next time reads as the
+# scheduler's too.
+_ZONE_SHIFT = timedelta(hours=1)
 _TIME_TEXT_MAX = 64             # characters of a job's time that are read as one
+_CALENDAR_TEXT_MAX = 256        # characters of a calendar expression that are read
+_CALENDAR_TIMES_KEPT = 256      # next times of calendar expressions that are kept, each for one minute of the clock
 CONFIG, JOBS, ALLOWLIST = "config.yaml", "cron/jobs.json", "shell-hooks-allowlist.json"
 TIER1_TREES = {"scripts": "Script", "hooks": "Hook file", "plugins": "Plugin file", "desktop-plugins": "Plugin file",
                "bin": "Program file", "lsp/bin": "Program file", "node/bin": "Program file",
@@ -962,12 +969,49 @@ def _interval(job: dict) -> Optional[timedelta]:
         return None
 
 
+@functools.lru_cache(maxsize=_CALENDAR_TIMES_KEPT)
+def _calendar_time_after(expr: str, wall: datetime) -> Optional[datetime]:
+    """The first time after *wall* (a time without a zone) that the calendar expression *expr* names, read with
+    the library Hermes reads these expressions with. None when it cannot be told: that library is not
+    installed, or the text is no expression."""
+    try:
+        from croniter import croniter
+
+        return croniter(expr, wall).get_next(datetime)
+    except Exception:
+        return None
+
+
+def _calendar_reach(expr: Any, recorded: Any, now: datetime) -> Optional[datetime]:
+    """The latest next run the scheduler gives a calendar schedule by itself at *now*: the first time the
+    expression names from now on, on the clock the recorded next run is written on (this computer's clock when
+    none is recorded), with ``_NEXT_RUN_SLACK`` and ``_ZONE_SHIFT`` on either side of it. None when it cannot
+    be told; an expression longer than ``_CALENDAR_TEXT_MAX`` is not read."""
+    if not isinstance(expr, str) or len(expr) > _CALENDAR_TEXT_MAX:
+        return None
+    try:
+        at = datetime.fromisoformat(recorded) if _when(recorded) is not None else datetime.now()
+        zone = at.tzinfo or at.astimezone().tzinfo
+        wall = (now + _NEXT_RUN_SLACK + _ZONE_SHIFT).astimezone(zone).replace(tzinfo=None, second=0, microsecond=0)
+        first = _calendar_time_after(expr, wall)
+        return None if first is None else first.replace(tzinfo=zone) + _ZONE_SHIFT
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _next_run_moved(old: dict, job: dict) -> bool:
-    """Whether the next run of a job is somewhere its recorded schedule does not put it. The scheduler itself
-    moves a next run: after a run, and past a run that was missed, to a time within one interval from now, and
-    it takes the next run of a job that ended away. Such a move is its own. A next run that cannot be read, or
-    one further away than an interval, is not; nor is one that is gone or earlier than recorded while the job did
-    not run. For a schedule that is no interval the distance cannot be told."""
+    """Whether the next run of a job is somewhere the scheduler does not put it. The scheduler itself moves a
+    next run: after a run, and past a run that was missed, to the next time the schedule gives from that
+    moment, and it takes the next run of a job that ended away. Such a move is its own. A next run that cannot
+    be read is not; nor is one that is gone or earlier than recorded while the job did not run. A later one is
+    read by the kind of the recorded schedule:
+
+    * an interval: one further away than an interval from now is not the scheduler's;
+    * a calendar schedule: neither is one past the first time the schedule names from now on
+      (``_calendar_reach``), nor any later one when that time cannot be told;
+    * a single time, and a schedule of no kind known here: the scheduler moves no next run ahead. Its own are
+      the recorded instant, the time the schedule itself names (it puts a missing next run back there) and a
+      moment that has come (it stamps one when a run is asked for)."""
     before, after = old.get("next_run_at"), job.get("next_run_at")
     if before == after:
         return False
@@ -976,7 +1020,16 @@ def _next_run_moved(old: dict, job: dict) -> bool:
         return not ran
     if is_now is None or (not ran and was is not None and is_now < was):
         return True
-    return step is not None and is_now > datetime.now(timezone.utc) + step + _NEXT_RUN_SLACK
+    now = datetime.now(timezone.utc)
+    if step is not None:
+        return is_now > now + step + _NEXT_RUN_SLACK
+    if is_now == was or is_now <= now + _NEXT_RUN_SLACK:
+        return False
+    schedule = old.get("schedule") if isinstance(old.get("schedule"), dict) else {}
+    if schedule.get("kind") == "cron":
+        reach = _calendar_reach(schedule.get("expr"), before, now)
+        return reach is None or is_now > reach
+    return is_now != _when(schedule.get("run_at"))
 
 
 def _payload(job: dict, v1: bool = False) -> dict:
@@ -2426,8 +2479,10 @@ class _Revert:
         run limit included. What the scheduler wrote stays: the runs that happened (``repeat.completed``,
         ``last_run_at``, the results), and a job that ended at the limit it had stays ended. The next run is the
         recorded one when the job did not run since switch-on. When it ran and its timing is what comes back, the
-        next run is the restored interval counted from the last run; for a schedule that is no interval it is
-        taken out, and Hermes works it out at its next look."""
+        next run is the restored interval counted from the last run. A job that runs once and is still to run
+        gets the recorded next run: the run it had was one that was asked for, and its own is still ahead. For
+        any other schedule that is no interval the next run is taken out, and Hermes works it out at its next
+        look."""
         ran = _ran(old, job)
         timing = (any(_plain(old.get(f)) != _plain(job.get(f)) for f in ("schedule", "timezone"))
                   or _next_run_moved(old, job))
@@ -2450,10 +2505,12 @@ class _Revert:
         else:
             job.pop("repeat", None)
         if ran and timing:
-            step, last = _interval(job), job.get("last_run_at")
+            step, last, schedule = _interval(job), job.get("last_run_at"), job.get("schedule")
+            once = isinstance(schedule, dict) and schedule.get("kind") == "once"
             try:
-                job["next_run_at"] = (datetime.fromisoformat(last) + step).isoformat()
-            except (TypeError, ValueError, OverflowError):  # no interval, or no readable last run
+                job["next_run_at"] = (old["next_run_at"] if once and _runnable(job)
+                                      else (datetime.fromisoformat(last) + step).isoformat())
+            except (KeyError, TypeError, ValueError, OverflowError):  # no interval, or no readable last run
                 job.pop("next_run_at", None)
 
     @staticmethod
