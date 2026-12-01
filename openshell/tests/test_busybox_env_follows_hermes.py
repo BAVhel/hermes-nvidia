@@ -26,7 +26,7 @@ WINDOWS = sys.platform == "win32"
 BUSYBOX = bb.find_busybox() if WINDOWS else None
 needs_busybox = pytest.mark.skipif(not BUSYBOX, reason="needs Windows and busybox-w32 (OPENSHELL_BUSYBOX or PATH)")
 
-_HERMES_PACKAGES = ("tools", "agent")
+_HERMES_PACKAGES = ("terminal_backends", "tools", "agent")
 _KIND = inspect.Parameter
 
 

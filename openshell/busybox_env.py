@@ -42,10 +42,17 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
-from tools.environments.base import BaseEnvironment
-from tools.environments.base_output import _pipe_stdin
-from tools.environments.base_session_env import _SNAP_TMP, _cwd_marker_printf, _passthrough_save_restore
-from tools.environments.local import LocalEnvironment, _make_run_env
+
+try:
+    from terminal_backends.environment import BaseEnvironment
+    from terminal_backends.environment_output import _pipe_stdin
+    from terminal_backends.environment_session_env import _SNAP_TMP, _cwd_marker_printf, _passthrough_save_restore
+    from terminal_backends.local import LocalEnvironment, _make_run_env
+except ImportError:  # a Hermes release that keeps its terminal backends under tools.environments
+    from tools.environments.base import BaseEnvironment
+    from tools.environments.base_output import _pipe_stdin
+    from tools.environments.base_session_env import _SNAP_TMP, _cwd_marker_printf, _passthrough_save_restore
+    from tools.environments.local import LocalEnvironment, _make_run_env
 
 logger = logging.getLogger(__name__)
 
