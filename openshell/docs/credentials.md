@@ -41,6 +41,7 @@ Every other key stays on the host.
 |---|---|
 | A provider with an API key stored in the profile's `.env` | Works |
 | A model server on this computer, with or without a key | Works |
+| A model from Hermes's Local Models page | Works while the local model server runs. See [Local Models](#local-models). |
 | Nous Portal, OpenAI Codex, xAI, MiniMax, Anthropic (Hermes's own sign-in) | Works. See [Provider sign-ins](sign-ins.md). |
 | A provider that is a program with its own sign-in | Not available |
 | Qwen OAuth, which keeps its sign-in outside the profile | Not available |
@@ -63,6 +64,33 @@ and the server's port.
 
 The Sandbox page's "Network" section shows the model's address with "Allowed".
 
+### Local Models
+
+A model chosen on Hermes's Local Models page runs on Hermes's own model server on this computer.
+The profile's `config.yaml` names no address for it, and the sandbox cannot see the server's state.
+
+- At every sandbox start the launcher reads the server's address and key on this computer.
+  It never starts or stops the server.
+- The sandbox's own settings name that address. The profile's `config.yaml` is not changed.
+- The server's key stays on this computer. The sandbox gets a placeholder that is valid at the
+  server's address only.
+- Another local model chosen while the sandbox is on is used with the next message.
+
+While the sandbox is on, the launcher looks at the server every 5 seconds.
+
+| The local model server | In the sandbox |
+|---|---|
+| Runs when the sandbox starts | The model answers |
+| Stops while the sandbox is on | Within 5 seconds, a chat says that the local model server is off |
+| Starts again at the same address | Within 5 seconds, the model answers again |
+| Starts after the sandbox, or starts again on another port | The launcher restarts the sandbox once no reply is running. Then the model answers |
+
+The launcher restarts the sandbox for the server at most 3 times in 60 seconds.
+Past that, the row asks you to turn the sandbox off and on.
+
+The Sandbox page's "Providers" section has a "Local models" row that says which of these holds.
+While the server does not answer in the sandbox, the row is marked "Not running".
+
 ## Read the Providers section
 
 Before the switch, the Sandbox page's "Providers" section lists the profile's providers, one row
@@ -83,6 +111,7 @@ each, with what each will do in the sandbox:
 | "Key withheld" | The model's endpoint was changed inside the sandbox |
 | "In config.yaml" | A key is written in `config.yaml` |
 | "No key" | The key's variable is not set in the profile's `.env` |
+| "Not running" | The local model server does not answer in the sandbox. See [Local Models](#local-models). |
 
 - While the sandbox is on, the section shows the launcher's rows, and signing in or out on the
   desktop's Keys page is refused.

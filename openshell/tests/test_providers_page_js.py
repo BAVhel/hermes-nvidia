@@ -215,7 +215,8 @@ def test_the_words(run):  # noqa: F811
     assert copy["mainModel"] == "Model" and copy["mainModelTip"] == MODEL_TIP
     assert copy["providerState"] == {"needs_sign_in": "Sign in first", "expired": "Sign-in expired",
                                      "unavailable": "Not available", "withheld": "Key withheld",
-                                     "key_in_config": "In config.yaml", "no_key": "No key"}
+                                     "key_in_config": "In config.yaml", "no_key": "No key",
+                                     "not_running": "Not running"}
     assert copy["moveToEnv"] == "Move to .env" and copy["move"] == "Move"
     assert copy["moveTitle"] == ["Move this key to .env?", "Move 3 keys to .env?"]
     assert copy["moveUnavailable"] == CANT_MOVE

@@ -88,17 +88,37 @@ def model_endpoints(layout: ProfileLayout, network: dict, capabilities: dict, re
                     sandboxed: bool = False) -> list[dict]:
     """The Network list's rows for the model addresses the profile's config names, each with whether the sandbox
     can open it. While the profile is *sandboxed*, an address on this computer counts only when it is pinned:
-    the drivers open the addresses the profile had at switch-on, never one written into the config since."""
+    the drivers open the addresses the profile had at switch-on, never one written into the config since.
+
+    An entry that names Hermes's own model server (the Local Models option) has no address in the config: its
+    row shows the address the server runs at now, and there is no row while no server runs (the Providers
+    section says so). While the profile is *sandboxed* the row is allowed only while the sandbox reaches the
+    server (``openshell_driver.local_server_state``)."""
+    from .openshell_driver import SERVING, local_server, local_server_names, local_server_state
+
     out = []
     pinned = _pinned_local_ports(layout) if sandboxed else None
-    for label, entry in _model_entries(_read_config(layout)):
+    config = _read_config(layout)
+    names = server = None
+    for label, entry in _model_entries(config):
         if len(out) >= MAX_MODEL_ROWS:
             break
         url = str(entry.get("base_url") or "").strip() or _provider_default_url(str(entry.get("provider") or ""))
+        local = False
         if not url:
-            continue
+            if names is None:  # asked once, and only for a config with an entry that has no address
+                from . import pins
+
+                names = local_server_names({"models": pins.model_entries(config)})[0]
+                server = local_server() if names else None
+            provider = entry.get("provider")
+            if server is None or not isinstance(provider, str) or provider.strip().lower() not in names:
+                continue
+            url, local = server["url"], True
         reach, via = endpoint_reach(url, network, capabilities, resolve, keyless=_takes_no_key(entry),
                                     pinned=pinned is None or _local_port(url) in pinned)
+        if local and sandboxed and local_server_state(layout.home) not in (None, SERVING):
+            reach, via = "blocked", None
         row = {"label": label, "provider": str(entry.get("provider") or ""), "url": url, "reach": reach, "via": via}
         if row not in out:
             out.append(row)
@@ -363,6 +383,7 @@ UNAVAILABLE = "unavailable"
 WITHHELD = "withheld"
 KEY_IN_CONFIG = "key_in_config"
 NO_KEY = "no_key"
+NOT_RUNNING = "not_running"  # Hermes's own model server (the Local Models option) while it does not answer
 
 # The sentence of a row, by reason: what the page shows, in one wording on both sides of the switch. The
 # reasons of a sign-in are the sign-in report's own (signins.py).
@@ -393,6 +414,15 @@ _SENTENCES = {
     "withheld": "Model endpoint changed in the sandbox. Key withheld.",
     "retrying": "Couldn't reach {label} to renew the sign-in. Trying again.",
     "lapsed": "The {label} sign-in wasn't renewed in time. The model answers again once it is.",
+    "local_off": "The local model server isn't running. Start it before you turn the sandbox on.",
+    "local_stopped": "The local model server isn't running. The model answers again once it is started.",
+    "local_off_at_start": "The local model server isn't running. Start it, and the sandbox restarts to use it.",
+    "local_restart": ("The local model server started after the sandbox. The sandbox restarts to use it once no "
+                      "reply is running."),
+    "local_off_limit": ("The local model server wasn't running when the sandbox started. Start it, then turn the "
+                        "sandbox off and on."),
+    "local_restart_limit": ("The local model server started after the sandbox. Turn the sandbox off and on to use "
+                            "it."),
 }
 # What differs while the sandbox is on: signing in, and moving a key, need the sandbox off.
 _SENTENCES_ON = {
@@ -415,6 +445,8 @@ _BLOCKS = {
 # and the terminal say it in this one line.
 _NOTES = {
     "model_no_key": "This profile's model has no key in .env ({env}). It won't answer in the sandbox until one is set.",
+    "model_local_off": ("This profile's model runs on the local model server, which isn't running. It won't answer "
+                        "in the sandbox until the server runs."),
 }
 MOVE_UNAVAILABLE = "This version can't move keys. Take the key out of config.yaml and save it in .env yourself."
 MOVE_WHILE_ON = "Turn the sandbox off for this profile first."
@@ -509,12 +541,15 @@ def switch_block(rows: list) -> Optional[dict]:
 
 
 def switch_note(rows: list) -> Optional[dict]:
-    """What to know before the switch is turned on, when nothing holds it: the profile's model has no key. The
-    switch is not what breaks such a model, so it is not held; the first message would fail, so it is said.
-    ``{"code", "reason", "rows"}`` or None."""
+    """What to know before the switch is turned on, when nothing holds it: the profile's model has no key, or
+    it runs on Hermes's own model server and that server is not running. The switch is not what breaks such a
+    model, so it is not held; the first message would fail, so it is said. ``{"code", "reason", "rows"}`` or
+    None."""
     for row in rows:
         if (row.get("main") or _main(row)) and row.get("state") == NO_KEY and row.get("env"):
             return {"code": "model_no_key", "reason": _NOTES["model_no_key"].format(env=row["env"]), "rows": [row["id"]]}
+        if (row.get("main") or _main(row)) and row.get("state") == NOT_RUNNING:
+            return {"code": "model_local_off", "reason": _NOTES["model_local_off"], "rows": [row["id"]]}
     return None
 
 
@@ -744,7 +779,31 @@ def _key_rows(layout: ProfileLayout, config: dict) -> tuple[list[dict], set]:
     secrets = pins.secrets(layout)
     found = discover_routes(layout.home, secrets, {"models": pins.model_entries(config), "allowed": [],
                                                    "tools": sorted(saved_tools(layout))})
-    return key_rows_of(found.routes, secrets, on_approval=found.on_approval)
+    rows, routed = key_rows_of(found.routes, secrets, on_approval=found.on_approval)
+    if found.local is not None and found.local["server"] is None:
+        rows.append(local_server_row(found.local["labels"], "local_off"))
+    return rows, routed
+
+
+_LOCAL_WHILE_ON = {"stopped": "local_stopped", "off": "local_off_at_start", "restart": "local_restart",
+                   "off_limit": "local_off_limit", "restart_limit": "local_restart_limit"}
+
+
+def local_server_row(labels, reason: str) -> dict:
+    """The row of Hermes's own model server (the Local Models option) while it does not answer in the sandbox:
+    *labels* are the model routes that name it and *reason* the sentence's (``local_off`` before the switch;
+    while the sandbox is on, the one of the server's state there, ``local_server_reason``)."""
+    from .openshell_driver import LOCAL_SERVER_LABEL
+
+    used = [use for use in (_route_use(label) for label in labels or ()) if use]
+    return _row("local_server", LOCAL_SERVER_LABEL, "key", NOT_RUNNING, _sentence(reason), main="model" in used,
+                fallback="fallback" in used)
+
+
+def local_server_reason(state) -> str:
+    """The sentence's reason for a state of Hermes's own model server while the sandbox is on
+    (``openshell_driver.local_server_state``); "" for a server the sandbox reaches and for no state."""
+    return _LOCAL_WHILE_ON.get(str(state or ""), "")
 
 
 _tool_uses: dict[str, dict] = {}  # profile home -> {category id: [address]}, as the last provider read found it
@@ -816,12 +875,13 @@ def _uses_text(uses) -> str:
 def key_rows_of(routes: list, secrets: dict, *, facts: bool = False, on_approval=()) -> tuple[list[dict], set]:
     """The key rows for *routes* (the driver's discovery) and the variables they are in: one row per variable,
     named after its provider, with every address it is bound to. A key on an address of the user's own that no
-    provider names is a "Custom endpoint"; a saved endpoint keeps its name. *facts*: each row also carries
+    provider names is a "Custom endpoint"; a saved endpoint keeps its name; the key of Hermes's own model server
+    is "Local models". *facts*: each row also carries
     ``hosts`` (``[{"host", "port"}]``) and ``used_by`` (the model routes configured with it), for a launcher's
     status. *on_approval*: keys of web services that are bound once a tool category is approved (the
     discovery's list); each gets a row that says so, and its variable is not among the ones returned."""
     from . import categories
-    from .openshell_driver import registered_keys
+    from .openshell_driver import LOCAL_SERVER_KEY_ENV, LOCAL_SERVER_LABEL, registered_keys
 
     registered = {env: label for label, env, _url, _entry in registered_keys(secrets)}
     by_env: dict[str, list] = {}
@@ -835,6 +895,8 @@ def key_rows_of(routes: list, secrets: dict, *, facts: bool = False, on_approval
         used = list(dict.fromkeys(use for route in configured for use in [_route_use(route.get("label"))] if use))
         if _route_use(label):
             label = _OWN_ENDPOINT  # the route's own name ("Model") is what the row's badge says
+        if env == LOCAL_SERVER_KEY_ENV:
+            label = LOCAL_SERVER_LABEL  # the key of Hermes's own model server, which the launcher supplies
         hosts = [{"host": urllib.parse.urlsplit(str(route.get("url") or "")).hostname or route.get("host"),
                   "port": route.get("port")} for route in bound]
         where = _join([_host_text(host["host"], host["port"]) for host in hosts])

@@ -561,30 +561,246 @@ def plan_mounts(request: LaunchRequest, masks: dict, runtime: Optional[HostRunti
 
 # -- credentials -> providers ------------------------------------------------------------------------
 
-def loopback_model_override(request: LaunchRequest) -> dict:
-    """Inside the sandbox a model server on host loopback is ``host.openshell.internal`` (the provider's endpoint);
+def model_override(request: LaunchRequest) -> dict:
+    """What the sandbox's managed scope says about the profile's model servers on this computer ({} for none).
+
+    Inside the sandbox a model server on host loopback is ``host.openshell.internal`` (the provider's endpoint);
     the profile keeps its own URL, so the switch turned off changes nothing, and the sandbox's managed scope
-    (``HERMES_MANAGED_DIR``, written by the supervisor) overrides it. Without this the sandboxed backend dials its
-    own loopback and every model call fails with a connection error. Returns the override written ({} if none)."""
+    overrides it. Without this the sandboxed backend dials its own loopback and every model call fails with a
+    connection error. Hermes's own model server has no URL in the profile: it gets one ``providers`` entry per
+    name the pinned model entries use for it (``local_server_override``), with the address this start found.
+    For such a profile the scope also says that Hermes inside starts no model server of its own
+    (``local_runtime.enabled``): nothing in a sandbox can start one, and with the setting on Hermes waits for
+    one before it says that the server is off."""
     from .settings_view import _model_entries
 
     config = _read_yaml(Path(request.home) / "config.yaml") if request.home else {}
     model = next((entry for label, entry in _model_entries(config) if label == "Model"), None)
     url = str((model or {}).get("base_url") or "").strip()
     parts = urllib.parse.urlsplit(url)
+    override: dict = {}
+    if url and (parts.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
+        netloc = HOST_GATEWAY + (f":{parts.port}" if parts.port else "")
+        override["model"] = {"base_url": urllib.parse.urlunsplit(parts._replace(netloc=netloc))}
+    pin = getattr(request, "pins", None)
+    if local_server_names(pin)[0]:
+        override["local_runtime"] = {"enabled": False}
+    override.update(local_server_override(pin, local_server_of(request)))
+    return override
+
+
+def loopback_model_override(request: LaunchRequest) -> dict:
+    """``model_override`` written into the sandbox's managed scope (``HERMES_MANAGED_DIR``, written by the
+    supervisor). Returns the override written ({} if none)."""
     managed = (request.env or {}).get("HERMES_MANAGED_DIR")
-    if not url or not managed or (parts.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+    override = model_override(request) if managed else {}
+    if not override:
         return {}
     import hermes_yaml
 
     from .managed import _merge
 
-    netloc = HOST_GATEWAY + (f":{parts.port}" if parts.port else "")
-    override = {"model": {"base_url": urllib.parse.urlunsplit(parts._replace(netloc=netloc))}}
     target = Path(managed) / "config.yaml"
-    current = (hermes_yaml.safe_load(target.read_text(encoding="utf-8")) or {}) if target.is_file() else {}
-    target.write_text(hermes_yaml.safe_dump(_merge(current, override), sort_keys=False), encoding="utf-8")
+    with managed_lock:
+        current = (hermes_yaml.safe_load(target.read_text(encoding="utf-8")) or {}) if target.is_file() else {}
+        target.write_text(hermes_yaml.safe_dump(_merge(current, override), sort_keys=False), encoding="utf-8")
     return override
+
+
+# -- Hermes's own model server (the Local Models option) ----------------------------------------------------
+# A model entry that names Hermes's own model server (provider ``llamacpp``, no address) is resolved by Hermes
+# through a state file in the Hermes data folder and the process that file records. A sandbox sees neither, so
+# Hermes inside finds no server. The launcher asks Hermes's reader on this computer and hands the sandbox the
+# answer: the address as a ``providers`` entry of the managed scope under the name the profile uses, and the
+# server's key as every key is handed in (a placeholder in ``LOCAL_SERVER_KEY_ENV``, valid at that one address).
+# The launcher only reads the server's state: it never starts, stops or restarts the server.
+LOCAL_SERVER_NAMES = ("llamacpp", "llama.cpp", "llama-cpp")
+LOCAL_SERVER_KEY_ENV = "HERMES_LOCAL_MODEL_KEY"
+LOCAL_SERVER_LABEL = "Local models"
+# While a sandbox runs, the supervisor looks at the server this often (seconds). A server that stopped is taken
+# out of the managed scope, so a chat reads Hermes's own sentence for a server that is off instead of a
+# connection error; a server that is back at the address and with the key the sandbox started with is put in
+# again.
+LOCAL_SERVER_LOOK = 5.0
+# The states of the server for the sandbox that runs (``local_server_state``): it answers there; it stopped
+# since the sandbox started; it was off when the sandbox started and still is; it runs, at an address or with a
+# key the sandbox was not started with, and the launcher restarts the sandbox for it. The last two end in
+# ``OVER_LIMIT`` while the launcher makes no such restart (``follow_local_server``): the user turns the sandbox
+# off and on then.
+SERVING, STOPPED, OFF_AT_START, NEEDS_RESTART = "serving", "stopped", "off", "restart"
+OVER_LIMIT = "_limit"
+_SAVED_ENDPOINT = "Saved endpoint "
+_LOOK = object()  # in place of a server: "ask Hermes now"
+_resolved: Optional[tuple] = None  # (launch request, the server its start found)
+# One writer of a sandbox's managed config at a time: a start that merges its override in, or a look at the
+# server. Each reads the file and writes it whole, so one that ran between the other's two steps would be undone.
+managed_lock = threading.Lock()
+_local_states: dict = {}  # profile home -> the server's state for the sandbox this launcher runs
+
+
+def local_server() -> Optional[dict]:
+    """Hermes's own model server as it runs on this computer now: ``{"url", "key"}``, the address as Hermes on
+    this computer dials it and the server's key ("" for a server that takes none). None when no server runs,
+    for a Hermes without the Local Models option, and for a recorded address that is not this computer's
+    loopback. Asked of Hermes's reader of the server's state, which checks the process the state records; it
+    reads one small file and starts nothing."""
+    try:
+        from hermes_cli.local_runtime.endpoint import managed_root
+
+        found = managed_root()
+    except Exception:  # a Hermes without this reader, or a state it cannot read: no server
+        return None
+    if not isinstance(found, tuple) or len(found) != 2 or not isinstance(found[0], str) or not found[0]:
+        return None
+    url = found[0].rstrip("/") + "/v1"
+    target = _endpoint(url)
+    if target is None or target[0] == target[2]:
+        return None
+    return {"url": url, "key": found[1] if isinstance(found[1], str) else ""}
+
+
+def _local_server_name(entry) -> Optional[str]:
+    """The name under which a pinned model entry means Hermes's own model server, None for any other entry.
+    An entry means it when its provider is one of ``LOCAL_SERVER_NAMES`` and it has no address. The profile's
+    model means it with an address too: Hermes resolves the model's provider through its own server whatever
+    address the entry carries. A provider's text is compared only when it is as short as a name."""
+    provider = entry.get("provider") if isinstance(entry, dict) else None
+    if not isinstance(provider, str) or len(provider) >= 16 or provider.strip().lower() not in LOCAL_SERVER_NAMES:
+        return None
+    if (entry.get("url") or entry.get("base_url")) and entry.get("label") != "Model":
+        return None
+    return provider.strip().lower()
+
+
+def local_server_names(pin: Optional[dict]) -> tuple[list, list]:
+    """``(names, labels)``: the provider names under which the pinned model entries mean Hermes's own model
+    server (``_local_server_name``), and the labels of those entries. A name the profile saved an endpoint
+    under is left out: Hermes then uses the saved endpoint. The pin's entries come from a config.yaml a sandbox
+    can have written: each is looked at once."""
+    models = (pin or {}).get("models")
+    models = models if isinstance(models, list) else []
+    saved, named = set(), []
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        label, name = entry.get("label"), _local_server_name(entry)
+        if isinstance(label, str) and label.startswith(_SAVED_ENDPOINT) and len(label) < 64:
+            saved.add(label[len(_SAVED_ENDPOINT):].strip().lower().replace(" ", "-"))
+        if name is not None:
+            named.append((name, str(label or "Model")[:80]))
+    named = [(name, label) for name, label in named if name not in saved]
+    return list(dict.fromkeys(name for name, _label in named)), [label for _name, label in named]
+
+
+def pinned_local_server(pin: Optional[dict], server=_LOOK) -> tuple[Optional[dict], Optional[dict]]:
+    """``(pin, local)``. *local* is None when no pinned entry names Hermes's own model server, else
+    ``{"names", "labels", "server"}`` with *server* (``local_server()`` when the caller names none). With a
+    server, the returned pin carries its address in every entry that names it, and ``LOCAL_SERVER_KEY_ENV`` as
+    the variable of its key when it has one: what the route discovery and the launcher's own rules read for
+    any model server on this computer. An entry that names the server and has an address of its own is kept
+    beside it, so that address is read as any model address is."""
+    names, labels = local_server_names(pin)
+    if not names:
+        return pin, None
+    server = local_server() if server is _LOOK else server
+    local = {"names": names, "labels": labels, "server": server}
+    if server is None:
+        return pin, local
+    models = []
+    for entry in pin["models"]:
+        if _local_server_name(entry) in names:
+            if entry.get("url") or entry.get("base_url"):
+                models.append(entry)
+            entry = {**entry, "provider": "custom", "base_url": server["url"], "url": server["url"],
+                     "api_mode": "chat_completions", "key_env": LOCAL_SERVER_KEY_ENV if server["key"] else "",
+                     "api_key_env": ""}
+        models.append(entry)
+    return {**pin, "models": models}, local
+
+
+def local_server_override(pin: Optional[dict], server: Optional[dict]) -> dict:
+    """The managed-scope entries that give Hermes inside the sandbox the address of Hermes's own model server:
+    one ``providers`` entry per name the pinned entries use for it (``local_server_names``), with the address as
+    the sandbox reaches it and, for a server with a key, the variable that holds the key's placeholder. Hermes
+    resolves such a name through its entry before it looks for the server's state. {} when no pinned entry
+    names the server or none runs."""
+    names = local_server_names(pin)[0] if server else []
+    target = _endpoint(server["url"]) if names else None
+    if target is None:
+        return {}
+    parts = urllib.parse.urlsplit(server["url"])
+    block = {"base_url": urllib.parse.urlunsplit(parts._replace(netloc=f"{target[0]}:{target[1]}"))}
+    if server["key"]:
+        block["key_env"] = LOCAL_SERVER_KEY_ENV
+    return {"providers": {name: dict(block) for name in names}}
+
+
+def local_server_of(request: LaunchRequest) -> Optional[dict]:
+    """Hermes's own model server as the start of *request* found it: asked once per start, and only when a
+    pinned entry names it, so the managed scope, the key's provider and the launcher's rules of one sandbox all
+    come from one answer."""
+    global _resolved
+    if _resolved is None or _resolved[0] is not request:
+        names = local_server_names(getattr(request, "pins", None))[0]
+        _resolved = (request, local_server() if names else None)
+    return _resolved[1]
+
+
+def local_server_state(home) -> Optional[str]:
+    """The state of Hermes's own model server for the sandbox this launcher runs for the profile at *home*
+    (``SERVING``, ``STOPPED``, ``OFF_AT_START`` or ``NEEDS_RESTART``, the last two with ``OVER_LIMIT`` at their
+    end while the launcher restarts no sandbox for the server); None when this process runs no sandbox whose
+    pinned entries name the server."""
+    return _local_states.get(str(home))
+
+
+def local_server_note(since: float) -> dict:
+    """Why the sandbox restarts when it does so for Hermes's own model server: the supervisor's restart note,
+    which the status carries as ``restarting`` and the page shows as its line."""
+    return {"why": "local_model", "reason": None, "folder": None,
+            "label": "Restarting the sandbox to use the local model server", "since": since}
+
+
+def managed_config_path(request: LaunchRequest) -> Path:
+    """The managed scope's config file of a sandbox start: in the folder the supervisor made, else in the one
+    the driver makes in the launcher's state folder."""
+    managed = (request.env or {}).get("HERMES_MANAGED_DIR")
+    return (Path(managed) if managed else Path(request.config_dir) / "managed") / "config.yaml"
+
+
+def set_local_server_entries(path: Path, names, entries: dict, still=None) -> bool:
+    """Make the ``providers`` entries of *names* in the managed config at *path* equal to *entries* (a name
+    without one is taken out), leaving everything else as it is. The file is replaced in one step, so Hermes
+    inside reads the config before the change or after it. *still*: asked right before the write; a False
+    answer (the sandbox this is for has ended) leaves the file alone. Returns whether the file was written."""
+    import hermes_yaml
+
+    with managed_lock:
+        try:
+            doc = hermes_yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            return False
+        if not isinstance(doc, dict):
+            return False
+        providers = doc.get("providers") if isinstance(doc.get("providers"), dict) else {}
+        wanted = {name: block for name, block in providers.items() if name not in names}
+        wanted.update({name: dict(entries[name]) for name in names if name in entries})
+        if wanted == providers:
+            return False
+        if wanted:
+            doc["providers"] = wanted
+        else:
+            doc.pop("providers", None)
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(hermes_yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+            if still is not None and not still():
+                tmp.unlink()
+                return False
+            os.replace(tmp, path)
+        except OSError:  # a reader has the file open: the next look writes it
+            return False
+        return True
 
 
 # OpenShell's policy DNS answers every name inside a Docker sandbox with a synthetic address from the benchmarking
@@ -691,15 +907,20 @@ class Discovery:
     pairs a model entry of the home names that the user did not set up (``{label, host, port, env}``);
     ``withheld``: keys that stay on the host; ``notes``: what was left out, and why; ``on_approval``: keys of web
     services that are bound once a tool category that uses them is approved (``{label, env, host, port,
-    categories}``)."""
+    categories}``); ``own``: the keys the launcher supplies itself, by variable (the key of Hermes's own model
+    server, which is in no file of the profile); ``local``: None when no pinned entry names Hermes's own model
+    server, else ``{"names", "labels", "server"}`` (``pinned_local_server``; ``server`` is None while none
+    runs)."""
     routes: list = field(default_factory=list)
     changed: list = field(default_factory=list)
     withheld: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     on_approval: list = field(default_factory=list)
+    own: dict = field(default_factory=dict)
+    local: Optional[dict] = None
 
 
-def discover_routes(home: Optional[Path], secrets: dict, pin: Optional[dict] = None) -> Discovery:
+def discover_routes(home: Optional[Path], secrets: dict, pin: Optional[dict] = None, server=_LOOK) -> Discovery:
     """Which host keys the sandbox gets, the address each may be used at, and where it travels on the wire.
 
     Read from the launcher's host-only copy: *secrets* (the pinned ``.env`` and secret sources) and *pin*
@@ -721,11 +942,19 @@ def discover_routes(home: Optional[Path], secrets: dict, pin: Optional[dict] = N
     only (b) binds. A model entry's ``key_env``/``api_key_env`` names its key; otherwise its provider's
     registered variables do (the first one set). Host loopback (a model server on this computer) is reached
     from inside as ``host.openshell.internal``, and only when a model entry names it. A pinned model entry on
-    this computer that ends up without a route is opened by the launcher's own rule (``local_models``)."""
+    this computer that ends up without a route is opened by the launcher's own rule (``local_models``).
+
+    A pinned entry that names Hermes's own model server has no address of its own: it is read with the address
+    of *server* (the server as it runs now when the caller names none; ``pinned_local_server``), and the
+    server's key is bound to that address like a key of the profile. Its value is in ``own``, never in
+    *secrets*."""
     from .settings_view import _model_entries, _provider_default_url
 
-    pin = pin or {}
-    found = Discovery()
+    pin, local = pinned_local_server(pin or {}, server)
+    found = Discovery(local=local)
+    if local is not None and local["server"] is not None and local["server"]["key"]:
+        found.own = {LOCAL_SERVER_KEY_ENV: local["server"]["key"]}
+        secrets = {**secrets, **found.own}
     bound: dict = {}
     placements: dict = {}
 
@@ -1220,8 +1449,10 @@ class CredentialSinkMixin:
         it)."""
         if not self._sandbox_runs():
             return False
-        wanted = {decl.id: (decl, secrets[env]) for decl, env in
-                  key_declarations(discover_routes(self._request.home, secrets, pin).routes)}
+        # Hermes's own model server counts as this sandbox's start found it: its key is not one the page saves.
+        found = discover_routes(self._request.home, secrets, pin, getattr(self, "_served", None))
+        values = {**secrets, **found.own}
+        wanted = {decl.id: (decl, values[env]) for decl, env in key_declarations(found.routes)}
         own = {cid: held for cid, held in self._decls.items() if held["own"] and cid in self._bound}
         if set(wanted) != set(own) or any(wanted[cid][0] != own[cid]["decl"] for cid in wanted):
             return False
@@ -1248,7 +1479,47 @@ class CredentialSinkMixin:
                 host, _, port = str(text or "").rpartition(":")
                 if host and port.isdigit():
                     opened.append((host, int(port)))
-        return local_models(getattr(request, "pins", None), opened)
+        return local_models(getattr(request, "pins", None), opened, getattr(self, "_served", None))
+
+    # -- Hermes's own model server while the sandbox runs ----------------------------------------
+    def _note_local_server(self, request: LaunchRequest, local: Optional[dict]) -> None:
+        """At a sandbox start: what the start found of Hermes's own model server, for the looks that follow
+        (``follow_local_server``). A profile whose pinned entries do not name the server gets none."""
+        self._local = None if local is None else {"request": request, "names": list(local["names"])}
+        if local is None:
+            _local_states.pop(str(request.home), None)
+        else:
+            _local_states[str(request.home)] = SERVING if self._served is not None else OFF_AT_START
+
+    def follow_local_server(self, restarts: bool = True) -> Optional[str]:
+        """One look at Hermes's own model server for the sandbox that runs (the supervisor makes one every
+        ``LOCAL_SERVER_LOOK`` seconds); returns the state it found, None when no sandbox runs whose pinned
+        entries name the server.
+
+        ``SERVING``: the server runs at the address and with the key this sandbox started with, and the managed
+        scope names it. Any other state takes its entries out of the managed scope, so Hermes inside says that
+        the local model server is off instead of failing to connect: ``STOPPED`` (it ran when the sandbox
+        started; once it is back the entries are put in again, without a restart), ``OFF_AT_START`` (it has not
+        run since the sandbox started) and ``NEEDS_RESTART`` (it runs, at an address or with a key this sandbox
+        has no provider for: a sandbox start finds it, and the supervisor makes one). *restarts* is whether the
+        supervisor makes such a restart now; while it makes none, the last two states end in ``OVER_LIMIT``."""
+        request, held = getattr(self, "_request", None), getattr(self, "_local", None)
+        if request is None or held is None or held["request"] is not request:
+            return None
+        started, now = self._served, local_server()
+        if now is not None and now == started:
+            state = SERVING
+        elif now is None and started is not None:
+            state = STOPPED
+        else:
+            state = (OFF_AT_START if now is None else NEEDS_RESTART) + ("" if restarts else OVER_LIMIT)
+        entries = local_server_override(request.pins, started).get("providers", {}) if state == SERVING else {}
+        if set_local_server_entries(managed_config_path(request), held["names"], entries,
+                                    lambda: getattr(self, "_request", None) is request):
+            self._note(f"local model server {state}: the managed scope "
+                       + ("names it again" if entries else "names no address for it"))
+        _local_states[str(request.home)] = state
+        return state
 
     def _register_providers(self, request: LaunchRequest) -> list[dict]:
         """Before the sandbox is created: the profile's keys as the host-only copy has them, and every
@@ -1257,15 +1528,18 @@ class CredentialSinkMixin:
             return self._register_providers_locked(request)
 
     def _register_providers_locked(self, request: LaunchRequest) -> list[dict]:
-        found = discover_routes(request.home, request.secrets, request.pins)
+        self._served = local_server_of(request)
+        found = discover_routes(request.home, request.secrets, request.pins, self._served)
+        self._note_local_server(request, found.local)
         self._changed, notes = found.changed, list(found.notes)
+        values = {**request.secrets, **found.own}
         for cid in [cid for cid, held in self._decls.items() if held["own"]]:
             del self._decls[cid]  # the keys of the start before; what the launcher declared stays
         for decl, env in key_declarations(found.routes):
             if any(held["env"] == env for held in self._decls.values()):
                 notes.append(f"{env} is already declared by the launcher; the key in the profile is not used")
                 continue
-            self.declare(decl, request.secrets[env], None, own=True)
+            self.declare(decl, values[env], None, own=True)
         groups = provider_groups([(held["decl"], held["env"]) for held in self._decls.values()])
         for group in groups[MAX_SANDBOX_PROVIDERS:]:
             for decl, env in group:
@@ -1500,12 +1774,14 @@ MODEL_RULE_PREFIX = usage_data.BUILTIN_PREFIX + "model_"
 MAX_LOCAL_MODELS = 32
 
 
-def local_models(pin: Optional[dict], opened=()) -> list[dict]:
+def local_models(pin: Optional[dict], opened=(), server=_LOOK) -> list[dict]:
     """The model addresses on this computer that the launcher opens by itself: every pinned model entry
     (``pins.route_pin``: the entries as they were at switch-on, never the home's config, which the sandbox can
     rewrite) whose address is this computer's loopback and that no provider opens (*opened*: the ``(host, port)``
     pairs of the providers' endpoints). ``[{"label", "host", "port", "url"}]``, one row per port, with ``host``
-    as the sandbox reaches it. Only the first ``MAX_LOCAL_MODELS`` entries are read."""
+    as the sandbox reaches it. Only the first ``MAX_LOCAL_MODELS`` entries are read. An entry that names Hermes's
+    own model server counts with the address of *server* (``pinned_local_server``)."""
+    pin = pinned_local_server(pin, server)[0]
     out: list[dict] = []
     taken = {(str(host).lower(), int(port)) for host, port in opened or ()}
     models = (pin or {}).get("models")

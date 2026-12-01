@@ -171,7 +171,8 @@ const T = {
     unavailable: 'Not available',
     withheld: 'Key withheld',
     key_in_config: 'In config.yaml',
-    no_key: 'No key'
+    no_key: 'No key',
+    not_running: 'Not running'
   },
   moveToEnv: 'Move to .env',
   moveTitle: n => (n === 1 ? 'Move this key to .env?' : `Move ${n} keys to .env?`),
@@ -1888,7 +1889,7 @@ function ProvidersBar({ view, ask, send, pending }) {
   )
 }
 
-const PROVIDER_BADGE = { expired: 'destructive', key_in_config: 'warn', needs_sign_in: 'warn', no_key: 'muted', unavailable: 'muted', withheld: 'warn' }
+const PROVIDER_BADGE = { expired: 'destructive', key_in_config: 'warn', needs_sign_in: 'warn', no_key: 'muted', not_running: 'muted', unavailable: 'muted', withheld: 'warn' }
 
 /** The rows, in the Keys part of the page. A row shows a name, a state and a sentence: never a value, and nothing
  *  to reveal. The bar above the tabs has the button that moves the keys written in config.yaml; where several are

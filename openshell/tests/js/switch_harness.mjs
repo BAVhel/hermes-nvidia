@@ -1058,6 +1058,17 @@ try {
     noView: P.ProvidersSection({ view: undefined, ask, send, pending: false })
   }
 
+  // Hermes's own model server (the Local Models option) while it does not answer in the sandbox
+  // (tests/test_local_models_page_js.py): the row has a state badge, before the switch and while on.
+  const localOff = { id: 'local_server', label: 'Local models', kind: 'key', state: 'not_running', detail: "The local model server isn't running. Start it before you turn the sandbox on.", main: true }
+  const localStopped = { ...localOff, detail: "The local model server isn't running. The model answers again once it is started.", main: false, fallback: true }
+  const localWorks = { id: 'key:HERMES_LOCAL_MODEL_KEY', label: 'Local models', kind: 'key', state: 'ready', detail: 'Works in the sandbox. The key stays on this computer and is used only at localhost:18434.', main: true, env: 'HERMES_LOCAL_MODEL_KEY' }
+  out.providers.localServer = {
+    off: slimSection(sectionOf(P.providersView(offS, cfg([localOff])))),
+    on: slimSection(sectionOf(P.providersView(onS([localStopped]), cfg([])))),
+    works: slimSection(sectionOf(P.providersView(onS([localWorks]), cfg([]))))
+  }
+
   // 3. The bar above the tabs.
   const pbarOf = view => {
     const tree = P.ProvidersBar({ view, ask, send })

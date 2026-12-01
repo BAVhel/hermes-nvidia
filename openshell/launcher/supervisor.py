@@ -33,6 +33,9 @@ GUARD_LIMIT, GUARD_WINDOW = 3, 60.0
 WATCH_INTERVAL = 0.25  # seconds between two looks of ``Supervisor.watch`` (the sandbox's exit, the guard)
 PRIVATE_LOOK = 1.0  # seconds between two looks at the top of the profile folder for a new credential-named entry
 PRIVATE_LIMIT = 3  # restarts for such entries within GUARD_WINDOW seconds; one more stops the sandbox
+# Restarts for Hermes's own model server within GUARD_WINDOW seconds (``Supervisor.follow_local_server``); past
+# them the sandbox keeps running and the page's row asks the user to turn it off and on.
+LOCAL_SERVER_LIMIT = 3
 RUN_ELSEWHERE_DIRNAME = "profiles_run_elsewhere"  # hermes_cli.profiles_run_elsewhere.RUN_ELSEWHERE_DIRNAME
 _PASSTHROUGH_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SystemDrive", "NUMBER_OF_PROCESSORS",
                     "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "OS")
@@ -96,6 +99,8 @@ class Supervisor:
         # Called (async) with the new names instead of a plain restart: the cards' restart pauses the replies
         # in flight and continues them afterwards (cards.py ``hide_new``; set by the launcher).
         self.on_private: Optional[Callable[[list], object]] = None
+        self._local_looked = float("-inf")  # the last look at Hermes's own model server; never: due at once
+        self._local_restarts: list[float] = []  # when the sandbox was restarted for that server
         # The profile's sign-ins, kept current on this computer while the sandbox is on (signins.py). The engine
         # is made at the first start that finds a pin and a driver that takes credentials; it then lives as long
         # as the launcher, in a thread of its own (a renewal waits on the network).
@@ -760,6 +765,7 @@ class Supervisor:
             elif self.state == "running" and not self._lock.locked():
                 await self.guard()
                 await self.hide_new_private()
+                await self.follow_local_server()
 
     async def guard(self) -> list:
         """One look at the credential files the driver keeps from the running sandbox (``SandboxDriver.guard``).
@@ -834,6 +840,45 @@ class Supervisor:
         except Exception as exc:
             log.warning("profile %s: the restart that hides %s failed: %s", self.layout.name, names, exc)
         return new
+
+    async def follow_local_server(self) -> Optional[str]:
+        """One look, at most every ``LOCAL_SERVER_LOOK`` seconds, at Hermes's own model server (the Local Models
+        option) for a profile whose pinned model entries name it; a driver without such a look is not asked.
+        The driver's look keeps the sandbox's managed scope in step with a server that stops and comes back
+        (``follow_local_server`` there). A server that runs at an address or with a key this sandbox has no
+        provider for started after the sandbox did, or came back on another port: only a sandbox that starts
+        with it reaches it, so the sandbox is restarted. The restart waits until no reply is running (the
+        driver's ``quiet``), so it cuts nothing a user waits for; a launcher that gave the driver no such
+        signal restarts at once. No more than ``LOCAL_SERVER_LIMIT`` such restarts are made within
+        ``GUARD_WINDOW`` seconds: past them the sandbox keeps running as it is, and the look tells the driver, so
+        the page's row asks the user to turn the sandbox off and on. Returns the state the look found. Never
+        raises."""
+        from .openshell_driver import LOCAL_SERVER_LOOK, NEEDS_RESTART, local_server_note
+
+        look = getattr(self.driver, "follow_local_server", None)
+        now = time.monotonic()
+        if (not callable(look) or self.state != "running" or self._lock.locked()
+                or now - self._local_looked < LOCAL_SERVER_LOOK):
+            return None
+        self._local_looked = now
+        self._local_restarts = [t for t in self._local_restarts if now - t < GUARD_WINDOW]
+        try:
+            state = await asyncio.to_thread(look, len(self._local_restarts) < LOCAL_SERVER_LIMIT)
+        except Exception:
+            log.debug("the look at the local model server failed", exc_info=True)
+            return None
+        if state != NEEDS_RESTART or self.state != "running" or self._lock.locked():
+            return state
+        if callable(getattr(self.driver, "turns_idle", None)) and not self.driver.quiet():
+            return state  # a reply is running: the next look asks again
+        self._local_restarts.append(now)
+        log.info("profile %s: the local model server runs where this sandbox has no provider for it; the "
+                 "sandbox restarts to use it", self.layout.name)
+        try:
+            await self.restart(note=local_server_note(time.time()))
+        except Exception as exc:
+            log.warning("profile %s: the restart for the local model server failed: %s", self.layout.name, exc)
+        return state
 
     # -- reporting ---------------------------------------------------------------------------
     def pending(self) -> dict:

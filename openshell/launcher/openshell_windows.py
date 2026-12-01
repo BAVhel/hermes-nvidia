@@ -46,7 +46,6 @@ import re
 import subprocess
 import threading
 import time
-import urllib.parse
 from pathlib import Path, PureWindowsPath
 from typing import Optional
 
@@ -56,7 +55,7 @@ from .driver import DriverUnavailable, LaunchRequest, NotSupported, ProposalChan
 from .gateway_service import TELEMETRY_OFF, gateway_log
 from .gateway_watch import GatewayWatch, registered as gateway_registered
 from .layout import inside, legacy_secret_cache_paths
-from .openshell_driver import (HOST_GATEWAY, CredentialSinkMixin, OpenShellConfig, config_from_spec, ensure_managed,
+from .openshell_driver import (CredentialSinkMixin, OpenShellConfig, config_from_spec, ensure_managed,
                                gateway_endpoint, leftover_names, model_rules, network_from_policy, network_rules,
                                other_profiles, parse_event, passthrough, profile_labels, sandbox_name)
 from .refusals import denied_in_events
@@ -1136,19 +1135,14 @@ class OpenShellWindowsDriver(CredentialSinkMixin, SandboxDriver):
 
     def _managed_overrides(self, request: LaunchRequest, env: dict) -> Optional[Path]:
         """Inside, a model on host loopback is ``host.openshell.internal``: the profile keeps its own URL
-        (the switch turned off changes nothing) and the sandbox's managed scope overrides it."""
-        self._model_overrides = {}
-        from .settings_view import _model_entries
-        from .openshell_driver import _read_yaml
+        (the switch turned off changes nothing) and the sandbox's managed scope overrides it. Hermes's own
+        model server, which has no URL in the profile, gets its address there too
+        (``openshell_driver.model_override``)."""
+        from .openshell_driver import managed_lock, model_override
 
-        config = _read_yaml(Path(request.home) / "config.yaml")
-        model = next((entry for label, entry in _model_entries(config) if label == "Model"), None)
-        url = str((model or {}).get("base_url") or "").strip()
-        parts = urllib.parse.urlsplit(url)
-        if not url or (parts.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        self._model_overrides = model_override(request)
+        if not self._model_overrides:
             return None
-        netloc = HOST_GATEWAY + (f":{parts.port}" if parts.port else "")
-        self._model_overrides = {"model": {"base_url": urllib.parse.urlunsplit(parts._replace(netloc=netloc))}}
         import hermes_yaml
 
         from .managed import _merge, write_managed_scope
@@ -1157,10 +1151,11 @@ class OpenShellWindowsDriver(CredentialSinkMixin, SandboxDriver):
         if target is None:
             target = write_managed_scope(Path(request.config_dir) / "managed", {})
             env["HERMES_MANAGED_DIR"] = str(target)
-        current = hermes_yaml.safe_load((target / "config.yaml").read_text(encoding="utf-8")) or {} \
-            if (target / "config.yaml").is_file() else {}
-        (target / "config.yaml").write_text(hermes_yaml.safe_dump(_merge(current, self._model_overrides),
-                                                                  sort_keys=False), encoding="utf-8")
+        with managed_lock:  # a look at Hermes's own model server writes this file too
+            current = hermes_yaml.safe_load((target / "config.yaml").read_text(encoding="utf-8")) or {} \
+                if (target / "config.yaml").is_file() else {}
+            (target / "config.yaml").write_text(hermes_yaml.safe_dump(_merge(current, self._model_overrides),
+                                                                      sort_keys=False), encoding="utf-8")
         return target
 
     def _root_denials(self, request: LaunchRequest) -> list[Path]:

@@ -9,8 +9,9 @@ plus ``env`` (a key's variable) and ``path`` (where a key is written in ``config
 ``ready`` (works in the sandbox), ``needs_sign_in`` (sign in on this computer with the sandbox off), ``expired``
 (the sign-in could not be renewed), ``unavailable`` (cannot work in a sandbox; ``detail`` says why), ``withheld``
 (the model's address was changed inside the sandbox, so the key stays on this computer), ``key_in_config`` (a key
-written in ``config.yaml``) or, before the switch only, ``no_key``. ``main`` marks the provider of the profile's
-model.
+written in ``config.yaml``), ``not_running`` (Hermes's own model server, the Local Models option, does not answer
+in the sandbox; ``detail`` says what to do) or, before the switch only, ``no_key``. ``main`` marks the provider of
+the profile's model.
 
 The rows and their sentences have one source, ``settings_view.py``, which also serves the Sandbox page:
 
@@ -122,6 +123,16 @@ def live_rows(layout, sign_ins: Optional[list], keys: Optional[list] = None, cha
     main_keys = {env for row in routes if row.get("state") == "key" and "model" in (row.get("used_by") or [])
                  for env in settings_view._registered_envs(str(row.get("provider") or ""))}
     held = {str(item.get("env")) for item in changed or [] if isinstance(item, dict)}
+    # Hermes's own model server while this sandbox does not reach it: its row says why, in place of its key's.
+    from . import openshell_driver
+
+    local = settings_view.local_server_reason(openshell_driver.local_server_state(layout.home))
+    if local:
+        held.add(openshell_driver.LOCAL_SERVER_KEY_ENV)
+        from . import pins
+
+        labels = openshell_driver.local_server_names(pins.route_pin(layout))[1]
+        facts.append({**settings_view.local_server_row(labels, local), "reason": local})
     for row in keys or []:
         if row.get("env") not in held:  # a withheld key has its row below
             facts.append({**row, "main": bool(row.get("main")) or row.get("env") in main_keys})
