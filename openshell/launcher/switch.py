@@ -80,6 +80,14 @@ while the gateway still has it (``_leftover_gone``). The profile then stays mark
 work to a launcher only when the launcher's state file names a process that is alive, and sends the launcher's
 token nowhere else.
 
+``hermes sandbox off`` never hands a second switch-off to a launcher that says it is switching off. A launcher
+that has switched its profile off stays up for a few seconds (the linger after ``switch/off``); a command that
+comes in that time, or while the launcher is still switching off for another command, waits for that launcher's
+outcome (``_other_switch_off``), and then ``turn_off_here`` finishes what is left, which for a profile that is
+off is nothing. A launcher whose profile is unmarked and whose service definition is gone marks nothing when it
+has no sandbox to end, and ends (launcher_cli.py ``_end_when_cut_off``). With a sandbox that runs or is not known
+to be gone it marks the profile and takes the sandbox back (``end_cut_off``).
+
 The hand-back (``handback.py``). Once the sandbox is off, Hermes on this computer reads the profile's
 home as its own, and the sandbox wrote most of it. So before the marker is cleared, in the launcher's
 ``switch/off`` and in ``turn_off_here`` alike, the home is compared with the baseline taken at
@@ -148,6 +156,8 @@ ENDING_WAIT = 30.0
 # still alive when the profile's marker is cleared marks the profile again (``end_cut_off``).
 LAUNCHER_GONE_WAIT = 30.0
 LAUNCHER_GONE_POLL = 0.1
+# How often a switch-off from a terminal asks a launcher that is switching off for another command how far it is.
+OTHER_OFF_POLL = 0.25
 # One hand-back step (making the list, the revert) may take this long; past it the switch goes on without the
 # step and says so. A profile folder that cannot be read through must not hold the switch.
 HANDBACK_TIMEOUT = 120.0
@@ -1025,8 +1035,16 @@ def turn_off_here(layout, *, handback_answer: Optional[str] = None, runtime=None
     proves that it is alive by the lock it holds (``LauncherLock``), which this command takes once the launcher
     has gone and keeps until it returns, so that no launcher marks the profile meanwhile. For a launcher of a
     build that takes no lock the service manager's word is waited for instead, and the marker is looked at once
-    more after one look of such a launcher. The answer is ``"state": "off"`` only with the profile unmarked."""
+    more after one look of such a launcher. The answer is ``"state": "off"`` only with the profile unmarked.
+
+    A launcher that says it is switching off is never handed a second switch-off: another command asked it, or
+    it has switched the profile off and stays up for a few seconds. Its teardown, run again over a profile that
+    is off, can fail, and a teardown that fails leaves the launcher running as for a profile that is on. So this
+    command waits for that switch-off's outcome (``_other_switch_off``) and then finishes here what is left to
+    do, which for a profile that is off is nothing: the answer is ``"state": "off"`` again. A refusal from a
+    launcher whose profile another command has switched off meanwhile is handled the same way."""
     state = running_launcher(layout)
+    on_before = switched_on(layout) or is_marked(layout)
     if state is not None:
         try:
             token = layout.token_path.read_text(encoding="utf-8").strip()
@@ -1035,8 +1053,16 @@ def turn_off_here(layout, *, handback_answer: Optional[str] = None, runtime=None
         port = int(state["port"])
         # A launcher that does not answer its status within a few seconds is not handed the switch-off (that
         # call waits minutes for a teardown): its service is ended below and the review is made from the files.
-        code, payload = (_launcher_off(port, token, handback_answer)
-                         if launcher_call(port, token, "GET", "status")[0] else (0, None))
+        answers, said = launcher_call(port, token, "GET", "status")
+        if answers == 200 and isinstance(said, dict) and said.get("switching_off"):
+            answers = _other_switch_off(layout, port, token, sleep)
+        code, payload = _launcher_off(port, token, handback_answer) if answers else (0, None)
+        if code not in (0, 200) and on_before and not switched_on(layout):
+            # The launcher refused, and the switch that was on when this command began is off on disk: another
+            # switch-off removed the service definition first, and the refusal is of a second one. The steps
+            # below see for themselves that the launcher has ended and that the gateway has no sandbox, and
+            # clear a marker that the launcher set meanwhile for a sandbox it could not confirm gone.
+            code = 0
         if code == 200:
             return {"stopped": "launcher", **(payload if isinstance(payload, dict) else {})}
         detail = payload if isinstance(payload, dict) else {}
@@ -1117,6 +1143,28 @@ def still_marked(layout) -> str:
     cleared: the command that tries again."""
     profile = "" if layout.name == "default" else f" -p {layout.name}"
     return f"The sandbox is off, but the profile stays marked. Run `hermes{profile} sandbox off` again."
+
+
+def _other_switch_off(layout, port: int, token: str, sleep: Callable[[float], None]) -> int:
+    """The launcher on *port* says that it is switching its profile off: wait for the outcome, and return the
+    status the launcher answers with once it is known, as the caller's own first question to it would.
+
+    0: the launcher has ended, or answers nothing. The caller goes on without it. Any other status, 200
+    included: the launcher answers and is not switching off, so that switch-off failed and left the launcher
+    running; the caller hands it this command's switch-off as usual. The launcher is asked every
+    ``OTHER_OFF_POLL`` seconds, for as long as a command waits for a launcher's teardown (``SWITCH_OFF_TIMEOUT``).
+    A launcher that is still switching off after that raises ``SwitchError``, and nothing was changed here."""
+    deadline = time.monotonic() + SWITCH_OFF_TIMEOUT
+    for _ in range(int(SWITCH_OFF_TIMEOUT / OTHER_OFF_POLL) + 1):
+        sleep(OTHER_OFF_POLL)
+        if running_launcher(layout) is None:
+            return 0
+        code, said = launcher_call(port, token, "GET", "status")
+        if not (code == 200 and isinstance(said, dict) and said.get("switching_off")):
+            return code
+        if time.monotonic() >= deadline:
+            break
+    raise SwitchError(not_stopped(layout, "another switch-off has not finished"), 502)
 
 
 def _launcher_gone(layout, lock: LauncherLock, sleep: Callable[[float], None],

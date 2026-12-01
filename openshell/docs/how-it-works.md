@@ -70,6 +70,15 @@ A launcher holds a lock on `openshell/<profile>/launcher.lock` for as long as it
 The command takes that lock to know that the launcher has ended, so it does not need the
 launcher's state file.
 
+A launcher that has switched its profile off stays up for about 5 seconds.
+A `sandbox off` that comes in that time, or while the launcher is still switching off, does not
+ask the launcher a second time: it waits until the launcher has ended and finishes what is left.
+
+A launcher that finds its profile unmarked and its login service's definition gone, and has no
+sandbox left to end, marks nothing and ends.
+While its sandbox runs or is not known to be gone, it marks the profile, ends the sandbox and
+clears the marker.
+
 ## The launcher's proxy
 
 - The proxy listens on `127.0.0.1` only.

@@ -302,28 +302,48 @@ async def _end_when_cut_off(layout, sup, request_stop) -> None:
     kept on the supervisor and never given back): a switch-off from a terminal waits for that lock before it
     clears the marker, so it never clears it under a launcher that is still alive. While another process holds
     the lock (a switch-off from a terminal that took it before this launcher did) the launcher ends nothing and
-    goes on looking."""
+    goes on looking.
+
+    The launcher ends without marking in one case only: the switch is off for its profile, and it has no
+    sandbox to end. The switch is off when the profile is unmarked and its service definition is gone: this
+    launcher's own ``switch/off`` or another command has removed both, the definition first. The launcher has
+    no sandbox when its supervisor is ``stopped``, which it is until its first start and after a ``stop`` that
+    ran to its end, and its driver says that the sandbox is gone. Nothing is left to take back then, and a mark
+    set here would stay behind if the launcher ended before it cleared it. In every other state a sandbox runs
+    or is not known to be gone, and the launcher marks the profile before it ends that sandbox, as above:
+    ``starting`` and ``restarting`` (a start under way: its driver can have created the sandbox already),
+    ``running``, ``stopping``, ``failed`` and ``exited`` (the supervisor has not stopped it), and ``stopped``
+    under a driver whose removal of the sandbox failed."""
     import asyncio
 
     from .launcher import supervisor
-    from .launcher.login_service import LauncherLock
+    from .launcher.login_service import LauncherLock, switched_on
     from .launcher.switch import cut_off, end_cut_off, forget_finished_start
 
     loop = asyncio.get_running_loop()
     lock = sup.launcher_lock = LauncherLock(layout)
     lock.take()
 
+    def sandbox_gone() -> bool:
+        gone = getattr(sup.driver, "sandbox_gone", None)
+        return bool(gone()) if callable(gone) else True
+
     def end_sandbox() -> bool:
         sup.abandon_start = True
         asyncio.run_coroutine_threadsafe(sup.stop(), loop).result()
-        gone = getattr(sup.driver, "sandbox_gone", None)
-        return bool(gone()) if callable(gone) else True
+        return sandbox_gone()
 
     while True:
         while sup.switching_off or lock.take() is False or not cut_off(layout):
             if not sup.switching_off:
                 forget_finished_start(layout)
             await asyncio.sleep(supervisor.WATCH_INTERVAL)
+        if not switched_on(layout) and sup.state == "stopped" and sandbox_gone():
+            print(f"hermes sandbox: the sandbox switch is off for profile '{layout.name}'; stopping.",
+                  file=sys.stderr, flush=True)
+            sup.abandon_start = True  # a start that begins before the launcher has ended gives up
+            request_stop()
+            return
         print(f"hermes sandbox: {_why_cut_off(layout)}; ending its sandbox.", file=sys.stderr, flush=True)
         # The status says so: a switch-on that comes meanwhile waits for this launcher to end.
         sup.switching_off = True

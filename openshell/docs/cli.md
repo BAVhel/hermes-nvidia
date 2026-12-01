@@ -82,6 +82,10 @@ When no launcher answers, `off` stops the login service, waits until the launche
 asks the gateway to delete the profile's sandbox. It unmarks the profile only after the launcher
 has ended and that sandbox is gone from the gateway.
 
+When the launcher is switching the profile off for another command, or has done so a moment ago,
+`off` waits until that launcher has ended and then finishes what is left.
+For a profile that is off it prints `"state": "off"` again and exits with status 0.
+
 Until then `off` exits with status 1 and prints "The sandbox couldn't be stopped (...). It stays
 switched on."
 See [The sandbox couldn't be stopped](troubleshooting.md#the-sandbox-couldnt-be-stopped).

@@ -106,6 +106,9 @@ on." when the gateway did not delete the profile's sandbox, or did not answer.
 It says so too when the profile's launcher was still running 30 seconds after its login service
 was stopped. The page says the same after "Couldn't finish turning off:".
 
+With the reason "another switch-off has not finished", another command or the page began to
+switch the profile off and was not done after 6 minutes.
+
 The profile stays switched on, and Hermes does not run it on this computer: the sandbox can still
 write the profile folder. Nothing was reverted.
 
