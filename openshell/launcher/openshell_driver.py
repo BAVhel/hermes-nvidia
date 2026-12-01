@@ -415,6 +415,7 @@ class MountPlan:
     masked: list = field(default_factory=list)  # credential stores hidden behind empty mounts
     held: list = field(default_factory=list)  # top-level credential files kept in the held folder (held.py)
     unmasked_absent: list = field(default_factory=list)  # stores that did not exist: watched instead
+    made: list = field(default_factory=list)  # absent folders this start made in the home to mount over
     runtime: list = field(default_factory=list)  # the host Hermes runtime, mounted read-only
     shadowed: list = field(default_factory=list)  # denied folders holding a runtime mount: empty, writable stand-ins
 
@@ -453,6 +454,18 @@ def held_stand_ins(state_dir: Path, home: Path) -> Path:
         (stand / name).chmod(0o444)
     stand.chmod(0o555)
     return stand
+
+
+def _record_made(home: Path, state_dir: Path, name: str) -> None:
+    """A folder the start made at the top of the home is the launcher's own change, made before the sandbox
+    exists: the record of switch-on takes the folder as it is, so the review at switch-off does not list it as
+    created while the sandbox was on. Nothing is done without such a record. Never raises."""
+    try:
+        from . import handback
+
+        handback.update_baseline_for_host_write(home, state_dir, files=[name])
+    except Exception:
+        log.warning("could not add %s to the record of switch-on", name, exc_info=True)
 
 
 def plan_mounts(request: LaunchRequest, masks: dict, runtime: Optional[HostRuntime] = None) -> MountPlan:
@@ -545,6 +558,20 @@ def plan_mounts(request: LaunchRequest, masks: dict, runtime: Optional[HostRunti
             # rename on the host would take away (and a mount on a link would land on the link's target).
             plan.held.append(str(path))
             continue
+        if home is not None and path.parent == home:
+            # A folder Hermes on this computer writes copies of the credential files into (quick snapshots,
+            # backups) is made when it is absent, so the mount is on it before the first copy is written, and
+            # noted, so a folder that is removed and made again while the sandbox runs is found (held.py
+            # ``cover``). A mount on a folder hides whatever is written into it afterwards.
+            # A link or a file under such a name is taken out first: the mount is never on a link.
+            there = path.is_dir() and not path.is_symlink()
+            try:
+                covered = held.cover(path, skip)
+            except held.HeldError as exc:
+                raise DriverUnavailable(str(exc)) from exc
+            if covered and not there:
+                plan.made.append(str(path))
+                _record_made(home, skip, path.name)
         if path.is_dir() and not path.is_symlink():
             add(masks["dir"], path, True)
         elif path.exists() or path.is_symlink():

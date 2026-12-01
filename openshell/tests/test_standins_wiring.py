@@ -258,7 +258,7 @@ def test_the_held_folder_leaves_exactly_that_name_out(tmp_path):
         (home / name).write_text("x", encoding="utf-8")
     taken = []
     linked = held.hold(home, [".env", "auth.json", "bws_cache.json"], taken.append, leave=("auth.json",))
-    assert linked == [".env", "bws_cache.json", ".op.env"] and taken == []
+    assert linked == [".env", "bws_cache.json", ".op.env", "auth.json.corrupt"] and taken == []
     assert not held.is_link(home / "auth.json") and (home / "auth.json").read_text(encoding="utf-8") == "x"
     assert held.is_link(home / ".env") and held.is_link(home / ".op.env") and held.is_link(home / "bws_cache.json")
     # what stands under that name is the sandbox's: the every-second look leaves it alone

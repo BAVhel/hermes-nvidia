@@ -236,7 +236,7 @@ it off and on.
 
 | What | Command |
 |---|---|
-| Hermes | `hermes update` |
+| Hermes | `hermes update`, after you switch the sandbox off in every profile: an update that migrates the settings writes a copy of `.env` into the profile folder, and a running sandbox can read that copy until it restarts. |
 | The plugin | The install command from [Install the plugin](#install-the-plugin), with `--force` added |
 | OpenShell | Nothing to run. After a plugin update that changes the pinned build, the new build is installed the next time a sandbox starts. |
 

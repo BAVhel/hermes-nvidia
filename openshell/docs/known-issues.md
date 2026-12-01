@@ -292,9 +292,15 @@ do not work inside the sandbox. Use them with the sandbox off.
 
 ### A copy of a credential file that is not found
 
-- A copy made while the sandbox is on is found within about a second, and the sandbox restarts.
-  Until that restart is done, the sandbox can read the copy.
+- A copy made at the top of the profile folder while the sandbox is on is found within about a
+  second, and the sandbox restarts. Until that restart is done, the sandbox can read the copy.
+- `hermes update` writes such a copy when it migrates the settings: `.env.bak-` and the time.
+  Switch the sandbox off before you run `hermes update`.
 - Only the top of the profile folder is looked at. A copy in a folder below it is not found.
+- The folders Hermes itself writes copies into are hidden as a whole from the start of the
+  sandbox: `state-snapshots`, `backups` and `backend_migration`. A link or a file that appears
+  under one of these names while the sandbox is on is moved to the quarantine folder within about a
+  second, and a copy that Hermes writes in that second goes where the link leads.
 - A copy is known by its name: the file's name with something after it (`.env.save`,
   `auth.json.bak`) or an editor's own name for it (`.env.swp`). A copy under another name, such as
   `auth - Copy.json` or `my-keys.txt`, is not found.
@@ -318,14 +324,38 @@ Switch the sandbox off before you edit or replace a credential file by hand.
 
 ### Linux: a credential store that first appears while the sandbox runs
 
-`.env`, `.op.env` and, for a profile without a sign-in the sandbox can use, `auth.json` are hidden
-even when they don't exist at the start.
+`.env`, `.op.env`, `auth.json.corrupt` and, for a profile without a sign-in the sandbox can use,
+`auth.json` are hidden even when they don't exist at the start.
+
+So are the folders `state-snapshots`, `backups` and `backend_migration`. The launcher makes each
+of them that is absent, as an empty folder, and leaves it in the profile. A snapshot or a backup
+that Hermes writes there while the sandbox runs is hidden and stays where it is at switch-off.
 
 Any other credential store that does not exist when the sandbox starts and is created on this
 computer while it runs can be read inside until the sandbox stops.
 It is then moved to the quarantine folder.
 
 Create such a file with the sandbox off.
+
+### Linux: a snapshot or backup folder removed while the sandbox runs
+
+`state-snapshots`, `backups` and `backend_migration` are hidden by a mount on the folder. A folder
+that is removed on this computer loses that mount. When it is made again, by hand or by the next
+`hermes backup --quick`, the sandbox can read it until the launcher finds it and restarts the
+sandbox, within about a second.
+
+Remove such a folder with the sandbox off.
+
+### Windows: a first snapshot taken while the sandbox is on
+
+The sandbox cannot open `state-snapshots`, `backups` or `backend_migration`, whether or not the
+folder exists when the sandbox starts.
+
+A folder among them that the profile did not have at switch-on and that Hermes makes while the
+sandbox is on is listed under "Always reverted" in the review at switch-off. The folder, with the
+snapshot in it, is then kept in `openshell/<profile>/handback/held`.
+
+Take the first snapshot of a profile with the sandbox off.
 
 ### Windows: names and sizes
 

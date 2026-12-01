@@ -14,6 +14,11 @@ appears under a name the sandbox can open. Readers on this computer follow the l
 and ``auth.json`` get the link even when they do not exist (a link with nothing behind it reads as absent): a
 first key saved or a first sign-in while the sandbox runs then creates the file inside the folder.
 
+A folder is hidden by a mount on the folder itself, which holds for everything written into it later. A folder
+that does not exist cannot be mounted over. So the folders Hermes writes copies of the credential files into
+(``layout.COPY_DIRS``: quick snapshots, backups) are made at the start when they are absent (``cover``). Such a
+folder stays in the profile, empty until Hermes writes its first copy there.
+
 The files are moved back under their names when the sandbox stops (``release``), before anything else looks at
 the home, so the layout exists only while a sandbox runs; a launcher that was killed leaves links that still
 resolve inside the home, and the next start or switch-off puts the files back.
@@ -44,9 +49,15 @@ log = logging.getLogger("openshell.held")
 
 DIRNAME = ".openshell-held"
 # Held even when absent: the files a process on this computer may create while the sandbox runs.
-ALWAYS = (".env", ".op.env", "auth.json")
+# ``auth.json.corrupt`` is the copy Hermes keeps of a sign-in store it cannot parse (``layout.COPY_FILES``).
+ALWAYS = (".env", ".op.env", "auth.json", "auth.json.corrupt")
 QUARANTINE_DIRNAME = "quarantine"  # the launcher's folder for what it takes out of a home (pins.py, the drivers)
 _RECORD = ".linked.json"  # in the held folder: the names ``hold`` put its link under (what ``guard`` watches)
+# The folders ``cover`` noted in this process, each open: (home, name) -> descriptor. An open folder keeps its
+# file number, so another folder under the same name is told from it for certain.
+_OPEN: dict = {}
+# What ``uncovered`` gave last for a name, so that it is given once: (home, name) -> (device, file number).
+_NAMED: dict = {}
 
 
 class HeldError(OSError):
@@ -81,6 +92,14 @@ def is_link(path) -> bool:
         return os.readlink(path) == _target(path.name)
     except (OSError, ValueError):
         return False
+
+
+def own_link(path) -> bool:
+    """Whether the link at *path* is the one the launcher keeps under that name while the home's files are
+    held: the name is in ``hold``'s record and the link reads as the launcher's. Never on Windows, where
+    nothing is held and a folder of that name in the home is not the launcher's."""
+    path = Path(path)
+    return os.name != "nt" and active(path.parent) and is_link(path) and path.name in _linked(path.parent)
 
 
 def active(home) -> bool:
@@ -144,6 +163,46 @@ def quarantine(state_dir, path) -> Path:
     return target
 
 
+def take_out_entry(state_dir, path) -> Path:
+    """Move what stands under the name *path* into the launcher's quarantine folder as the entry it is
+    (``<state>/quarantine/<time>/<name>``) and give its new place. The entry is renamed, which moves a symbolic
+    link or a junction and never what it leads to: nothing behind a link is listed, opened, moved or removed.
+    A rename cannot reach a quarantine folder on another volume. A link is then taken off as the link, and its
+    target is kept as text in the place the link would have had (``<name>.link.txt``). Raises ``OSError`` for
+    anything else that cannot be renamed there."""
+    from .layout import stands_for_another
+
+    path = Path(path)
+    dest = Path(state_dir) / QUARANTINE_DIRNAME / time.strftime("%Y%m%d-%H%M%S")
+    dest.mkdir(parents=True, exist_ok=True)
+    target, n = dest / path.name, 0
+    while os.path.lexists(target) or os.path.lexists(f"{target}.link.txt"):
+        n += 1
+        target = dest / f"{path.name}.{n}"
+    try:
+        os.rename(path, target)
+        return target
+    except OSError:
+        st = os.lstat(path)
+        if not stands_for_another(st):
+            try:
+                dest.rmdir()  # the folder made for it, when nothing else is in it
+            except OSError:
+                pass
+            raise
+    try:
+        leads_to = os.readlink(path)
+    except (OSError, ValueError):
+        leads_to = ""
+    note = Path(f"{target}.link.txt")
+    note.write_text(leads_to, encoding="utf-8", errors="replace")
+    if stat.S_ISDIR(st.st_mode):
+        os.rmdir(path)  # a junction: the link itself
+    else:
+        os.unlink(path)
+    return note
+
+
 def _lstat(path) -> Optional[os.stat_result]:
     try:
         return os.lstat(path)
@@ -172,6 +231,87 @@ def _linked(home) -> list[str]:
     return _held_names(home)
 
 
+def _key(home) -> str:
+    return os.path.normcase(os.path.abspath(str(home)))
+
+
+def cover(path, state_dir=None) -> bool:
+    """Make sure a real folder stands at *path*, one of ``layout.COPY_DIRS`` at the top of a home whose files
+    are held, for the driver that mounts over it. A folder that is absent is made (owner only), so the mount is
+    on it before Hermes on this computer writes its first copy there. It stays in the profile afterwards, as
+    the folder that Hermes's own first copy leaves. The folder is kept open until ``release``, so ``uncovered``
+    can tell another folder under its name. Call only while no sandbox runs over the home, after ``hold``.
+
+    With *state_dir*, a link or a file under the name is taken out first, as itself (``take_out_entry``), and
+    the folder is made in its place: a mount on a link lands on what the link leads to, and Hermes writes its
+    copies through the link. ``HeldError`` when that entry cannot be taken out. False when nothing is held, the
+    name is no such folder, something else stands under it and no *state_dir* is given, or the folder cannot be
+    made."""
+    from .layout import COPY_DIRS, in_the_way
+
+    path = Path(path)
+    home = path.parent
+    with lock(home):
+        if os.name == "nt" or path.name not in COPY_DIRS or not active(home):
+            return False
+        if state_dir is not None and in_the_way(path):
+            try:
+                kept = take_out_entry(state_dir, path)
+            except OSError as exc:
+                raise HeldError(f"{path.name} in the profile folder is not a folder and could not be moved out "
+                                f"({exc.strerror or exc}). Remove it, then turn the sandbox on again.") from exc
+            log.warning("%s was no folder of its own; what stood there is in the quarantine folder: %s", path, kept)
+        try:
+            if _lstat(path) is None:
+                os.mkdir(path, 0o700)
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            log.warning("could not prepare %s for the mount that hides it: %s", path, exc)
+            return False
+        stale = _OPEN.pop((_key(home), path.name), None)
+        if stale is not None:
+            os.close(stale)
+        _OPEN[(_key(home), path.name)] = fd
+        return True
+
+
+def uncovered(home) -> list[str]:
+    """While a sandbox runs: the folders ``cover`` noted under whose name something else stands by now. Such a
+    folder was removed on this computer and made again, by hand or by the next snapshot. The mount that hid it
+    went with the folder it was on, so what is there now can be read inside until the sandbox restarts. A name
+    with nothing under it is not given: nothing is there to read. What stands under a name is given once.
+    [] when this process noted nothing for the home."""
+    home = Path(home)
+    key = _key(home)
+    with lock(home):
+        found = []
+        for (noted, name), fd in sorted(_OPEN.items()):
+            st = _lstat(home / name) if noted == key else None
+            if st is None:
+                continue
+            try:
+                was = os.fstat(fd)
+            except OSError:
+                continue
+            now = (st.st_dev, st.st_ino)
+            if now == (was.st_dev, was.st_ino) or _NAMED.get((key, name)) == now:
+                continue
+            _NAMED[(key, name)] = now
+            found.append(name)
+        return found
+
+
+def _uncover(home: Path) -> None:
+    """Let the folders ``cover`` noted for *home* go, and forget what ``uncovered`` gave for them."""
+    key = _key(home)
+    for noted in [k for k in _OPEN if k[0] == key]:
+        _NAMED.pop(noted, None)
+        try:
+            os.close(_OPEN.pop(noted))
+        except OSError:
+            pass
+
+
 def hold(home, names: Iterable[str], take_out: Callable[[Path], object], leave: Iterable[str] = ()) -> list[str]:
     """Move the credential files *names* (at the top of *home*) into the held folder and leave the launcher's link
     under each name; ``ALWAYS`` names get the link even when absent. Call only while no sandbox runs over the
@@ -182,8 +322,10 @@ def hold(home, names: Iterable[str], take_out: Callable[[Path], object], leave: 
     *leave*: names that are neither moved nor linked, ``ALWAYS`` or not. They are the sign-in files the sandbox
     writes a stand-in for: the launcher took the real file out of the home beforehand (``pins.vacate``), and the
     name has to stay a plain entry the sandbox can create."""
+    from .layout import COPY_DIRS
+
     home = Path(home)
-    left = set(leave)
+    left = {*leave, *COPY_DIRS}  # a folder Hermes writes copies into is mounted over (``cover``), never linked
     with lock(home):
         release(home, take_out)
         held = folder(home)
@@ -224,6 +366,7 @@ def release(home, take_out: Callable[[Path], object]) -> dict:
 def _release(home: Path, take_out: Callable[[Path], object]) -> dict:
     held = folder(home)
     out: dict = {"restored": [], "taken_out": []}
+    _uncover(home)
     if active(home):
         for name in _held_names(home):
             top = home / name

@@ -64,6 +64,19 @@ WRITABLE_STORE_DIRS = ("cache", "runtime", "workspace")
 # home_data_layout.LEGACY_SECRET_CACHE_PATHS lists each of them itself, and the launcher removes them before a
 # launch (remove_legacy_secret_copies).
 _EXTRA_NESTED_STORES = ("cache/op_cache.json",)  # 1Password secret values (agent/secret_sources/onepassword.py)
+# The folders at the top of a profile home into which Hermes on this computer writes copies of the profile's
+# credential files, also while a sandbox is on: the quick snapshots (``hermes backup --quick``, ``/snapshot`` and
+# the snapshot an update takes hold ``.env``, ``auth.json`` and ``config.yaml``), the archives an update or an
+# import takes and the copies of ``config.yaml`` (``backups/config``), and the copies a backend migration keeps
+# of ``.env`` and ``config.yaml``. Each is on every start's list, present or not, whatever the installed Hermes
+# lists, so a copy written there later is hidden from its first byte: the Windows driver denies the path, and
+# the Linux driver makes a folder that is absent and mounts over it (openshell_driver.py ``plan_mounts``,
+# held.py ``cover``).
+COPY_DIRS = ("state-snapshots", "backups", "backend_migration")
+_COPY_NAMES = frozenset(os.path.normcase(name) for name in COPY_DIRS)
+# The copy Hermes keeps of a sign-in store it cannot parse, under a name that is always the same. It is on every
+# start's list as well; the Linux driver keeps the launcher's link under the name (held.py ``ALWAYS``).
+COPY_FILES = ("auth.json.corrupt",)
 
 log = logging.getLogger("openshell.layout")
 
@@ -543,10 +556,13 @@ def credential_paths(home: Path) -> list[Path]:
     cannot rename a folder between them. Stores below a folder the sandbox writes (WRITABLE_STORE_DIRS) stay
     listed by their own paths; the Windows driver refuses to start while one of them exists.
     Absent paths are listed too: the sandbox cannot create one by opening it (a rename onto the path still
-    works on MXC 1.0.1, see NVIDIA/OpenShell#5033), and every deny's parent is the home itself or a folder MXC sees."""
+    works on MXC 1.0.1, see NVIDIA/OpenShell#5033), and every deny's parent is the home itself or a folder MXC sees.
+    The places Hermes writes copies of these stores to under a fixed name (``COPY_DIRS``, ``COPY_FILES``) are
+    listed by the launcher itself, present or not."""
     from hermes_cli.profiles import PROFILE_CREDENTIAL_PATHS
 
     paths = {_hidden_path(home, rel) for rel in (*PROFILE_CREDENTIAL_PATHS, *_EXTRA_NESTED_STORES)}
+    paths.update(home / name for name in (*COPY_DIRS, *COPY_FILES))
     if home.is_dir():
         paths.update(entry for entry in home.iterdir() if is_private_name(entry.name))
     return sorted(paths)
@@ -563,6 +579,209 @@ def is_private_name(name: str) -> bool:
         return True
     folded = name.casefold()
     return bool(_KEY_FILE_COPY.fullmatch(folded)) and not folded.endswith(".lock")
+
+
+def stands_for_another(st) -> bool:
+    """Whether the look *st* (``os.lstat``) shows an entry that stands for another name: a symbolic link, or on
+    Windows a junction or another reparse point of that kind. A folder that Windows marks as stored elsewhere
+    without standing for another name (the placeholder of a cloud folder) is the folder it is."""
+    surrogate = (getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                 and getattr(st, "st_reparse_tag", 0) & _NAME_SURROGATE)
+    return stat.S_ISLNK(st.st_mode) or bool(surrogate)
+
+
+def in_the_way(path) -> bool:
+    """Whether something stands at *path* that is no folder of its own: a symbolic link, a junction, a file.
+    One look that follows nothing; False when nothing is there."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISDIR(st.st_mode) or stands_for_another(st)
+
+
+def clear_copy_names(layout: ProfileLayout) -> list[str]:
+    """Take out what stands under a ``COPY_DIRS`` name at the top of the home and is no folder of its own, and
+    give the names it stood under. The sandbox writes the top of the home: a link it leaves under such a name
+    toward a folder it reads makes Hermes on this computer write its next snapshot, keys included, into that
+    folder. The entry goes into the launcher's quarantine folder as itself (held.py ``take_out_entry``): a link
+    as the link, and nothing it leads to is listed, opened, moved or removed. The record of switch-on takes the
+    name as it is afterwards, so the review does not list the launcher's own change. The launcher's links for
+    held files stand under file names only (held.py ``hold``), never under one of these names, so every link
+    here is taken out. An entry that cannot be taken out stays and is named all the same. Never raises."""
+    from . import held
+
+    found = []
+    for name in COPY_DIRS:
+        path = layout.home / name
+        if not in_the_way(path):
+            continue
+        found.append(name)
+        try:
+            kept = held.take_out_entry(layout.state_dir, path)
+        except OSError as exc:
+            log.warning("%s is no folder of its own and could not be moved out: %s", path, exc)
+            continue
+        # The entry is named by where it was and where it is: what a link leads to is text the sandbox chose.
+        log.warning("%s was no folder of its own; what stood there is in the quarantine folder: %s", path, kept)
+        _own_change(layout, name)
+    return found
+
+
+def _own_change(layout: ProfileLayout, name: str) -> None:
+    """The launcher moved what stood under *name* at the top of the home: the record of switch-on takes the
+    name as it is, so the review does not list the launcher's own change. Never raises."""
+    try:
+        from . import handback
+
+        handback.update_baseline_for_host_write(layout.home, layout.state_dir, files=[name])
+    except Exception:
+        log.warning("could not take %s out of the record of switch-on", name, exc_info=True)
+
+
+# The links that stood under listed names at the top of a home when its sandbox started and that a start left
+# there, because they lead out of the sandbox's reach (the user's own arrangement): home -> {name: one look at
+# the link}. ``clear_links_into_reach`` writes it at every start; ``clear_new_links`` takes out, while the
+# sandbox runs, a link that is not in it.
+_STANDING: dict = {}
+# The links ``clear_new_links`` could not take out and said so about, so that each is said once.
+_SAID: set = set()
+# How many folders above a link's target that is not there are looked at for one that is (``leads_into``).
+LINK_PARENTS = 64
+
+
+def _home_key(home) -> str:
+    return os.path.normcase(os.path.abspath(str(home)))
+
+
+def _link_look(st) -> tuple:
+    """What tells one link from another by a look at the link alone: where it is kept, how long its text is,
+    and when it was made or changed."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def leads_into(path, roots, plain: Optional[set] = None) -> bool:
+    """Whether a store written through the link at *path* lands in one of the folders *roots* (the home, the
+    folders the sandbox is granted), or where it lands cannot be told. The link's text is the sandbox's to
+    choose, so it is never taken as a path: a text longer than ``PATH_CHARS`` is no target, on Windows a link
+    that leads off this computer's drives is not opened (``on_this_computer``), and the system resolves the
+    rest, with its own limit on a chain of links. Where nothing is behind the link, a store made through it
+    lands below the nearest folder above its target that is there, ``LINK_PARENTS`` folders up at most. The
+    place found is compared with each root as paths and by what both point to (``inside``). Nothing behind the
+    link is listed or read."""
+    link = os.fspath(path)
+    try:
+        text = os.readlink(link)
+    except (OSError, ValueError):
+        return True
+    if len(text) > PATH_CHARS or not on_this_computer(link, plain):
+        return True
+    if os.name == "nt":
+        place = _drive_target(link, text)
+        if place is None:
+            return True
+    else:
+        place = os.path.join(os.path.dirname(link), text)
+    try:
+        os.stat(link)
+        place = link
+    except (FileNotFoundError, NotADirectoryError):
+        for _ in range(LINK_PARENTS):
+            place = os.path.dirname(place)
+            if os.path.exists(place):
+                break
+        else:
+            return True
+    except (OSError, ValueError):
+        return True  # a loop, a chain past the system's limit, a folder this account cannot search
+    try:
+        real = os.path.realpath(place)
+    except (OSError, ValueError):
+        return True
+    above = identities(real, plain)
+    return any(inside(real, root, above=above, plain=plain) for root in roots)
+
+
+def clear_links_into_reach(layout: ProfileLayout, grants: "Grants") -> list[str]:
+    """At a start: take out every link at the top of the home under a name the start lists (*grants*.denied)
+    that leads into the home, the sandbox's scratch or a folder the sandbox is granted, or of which that cannot
+    be told (``leads_into``). A credential that Hermes on this computer writes through such a link lands where
+    the sandbox reads, whoever made the link. The link goes into the quarantine folder as itself (held.py
+    ``take_out_entry``), and the record of switch-on takes the name as it is. A link that leads anywhere else
+    is the user's own arrangement: it stays, and it is noted as standing there (``_STANDING``). The launcher's
+    own link for a held file, left by a launcher that ended, is ``held.release``'s to settle. The three names of
+    ``COPY_DIRS`` are ``clear_copy_names``'s. Returns the names taken out; ``LayoutError`` when a link cannot be
+    taken out."""
+    from . import held
+
+    home = layout.home
+    roots = _dedupe([home, layout.box, *grants.readwrite, *grants.readonly])
+    plain: set = set()
+    standing, taken = {}, []
+    for path in grants.denied:
+        path = Path(path)
+        if path.parent != home or path.name in COPY_DIRS:
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stands_for_another(st) or held.own_link(path):
+            continue
+        if not leads_into(path, roots, plain):
+            standing[os.path.normcase(path.name)] = _link_look(st)
+            continue
+        try:
+            kept = held.take_out_entry(layout.state_dir, path)
+        except OSError as exc:
+            raise LayoutError(f"{path.name} in the profile folder is a link into a folder the sandbox reads and "
+                              "could not be moved out. Remove it, then turn the sandbox on again.") from exc
+        log.warning("%s was a link into a folder the sandbox reads; the link is in the quarantine folder: %s",
+                    path, kept)
+        _own_change(layout, path.name)
+        taken.append(path.name)
+    _STANDING[_home_key(home)] = standing
+    return taken
+
+
+def clear_new_links(layout: ProfileLayout, listed) -> list[str]:
+    """While a sandbox runs: take out every link at the top of the home under a name in *listed* (``listed_names``
+    of the running sandbox's start: its credential stores, present or absent then) that did not stand there
+    when the sandbox started, wherever it leads. Hermes inside the sandbox makes files and folders under these
+    names, never links, and the user's own link was there at the start (``_STANDING``). The launcher's own
+    link for a held file is told by its record and its text (held.py ``own_link``). One look at each name
+    that follows nothing; nothing is listed. The link goes into the quarantine folder as itself. The names of
+    ``COPY_DIRS`` are ``clear_copy_names``'s. Returns the names taken out. Never raises."""
+    from . import held
+
+    home = layout.home
+    key = _home_key(home)
+    standing = _STANDING.setdefault(key, {})
+    taken = []
+    for name in sorted(listed):
+        if name in _COPY_NAMES:
+            continue
+        path = home / name
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        look = _link_look(st)
+        if not stands_for_another(st) or standing.get(name) == look:
+            continue
+        if held.own_link(path):
+            standing[name] = look
+            continue
+        try:
+            kept = held.take_out_entry(layout.state_dir, path)
+        except OSError as exc:
+            if (key, name, look) not in _SAID:
+                _SAID.add((key, name, look))
+                log.warning("%s became a link while the sandbox was on and could not be moved out: %s", path, exc)
+            continue
+        log.warning("%s became a link while the sandbox was on; the link is in the quarantine folder: %s", path, kept)
+        taken.append(name)
+    return taken
 
 
 def listed_names(home: Path, paths) -> frozenset:
@@ -582,14 +801,21 @@ def new_private_entries(home: Path, listed) -> list[str]:
     A name is looked up in *listed* as the file system compares names, so ``.ENV`` beside a listed ``.env`` is
     found where the two are two files. A writer's temp file is found once it has stayed for ``TEMP_GRACE``
     seconds: one of a write under way is gone before a restart could hide it. One listing of the folder,
-    nothing opened. [] when the folder cannot be listed."""
+    nothing opened. [] when the folder cannot be listed.
+
+    A folder the start mounted over that is another folder by now is found as well, although its name is in
+    *listed*: it was removed on this computer and made again, and the mount went with the folder it was on
+    (held.py ``uncovered``)."""
+    from . import held
+
     try:
         with os.scandir(home) as entries:
             names = [entry.name for entry in entries]
     except OSError:
         return []
     new = sorted(name for name in names if os.path.normcase(name) not in listed and is_private_name(name))
-    return [name for name in new if not _write_under_way(Path(home) / name)]
+    new = [name for name in new if not _write_under_way(Path(home) / name)]
+    return sorted({*new, *held.uncovered(home)})
 
 
 def _write_under_way(path: Path) -> bool:
@@ -675,6 +901,13 @@ def profile_grants(layout: ProfileLayout, runtime: Runtime, folders: list[dict])
     (``plain_folder``: a link that stands where one of them is, is taken off and never granted), and removes the old
     secret store copies core no longer uses (remove_legacy_secret_copies)."""
     remove_legacy_secret_copies(layout.home)
+    # A link or a file under the name of a folder Hermes writes copies of the credential files into is taken out
+    # first. When it cannot be, the start is refused: a copy written through it is hidden by nothing.
+    clear_copy_names(layout)
+    left = [name for name in COPY_DIRS if in_the_way(layout.home / name)]
+    if left:
+        raise LayoutError(f"{left[0]} in the profile folder is not a folder and could not be moved out. "
+                          "Remove it, then turn the sandbox on again.")
     for name in sandbox_readonly_dirs():
         (layout.home / name).mkdir(parents=True, exist_ok=True)
     box = box_dirs(layout)
@@ -692,6 +925,9 @@ def profile_grants(layout: ProfileLayout, runtime: Runtime, folders: list[dict])
         (grants.readwrite if folder.get("access") == "rw" else grants.readonly).append(Path(folder["path"]))
     grants.readonly = _dedupe(p for p in grants.readonly if p not in grants.readwrite)
     grants.readwrite, grants.denied = _dedupe(grants.readwrite), _dedupe(grants.denied)
+    # A link under another listed name that leads into what the sandbox reads is taken out as well; one that
+    # leads anywhere else is the user's own and is noted as standing there.
+    clear_links_into_reach(layout, grants)
     return grants
 
 

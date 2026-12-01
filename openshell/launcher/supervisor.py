@@ -16,8 +16,8 @@ from . import pins as key_pins
 from . import provider_rows, settings_view, standins
 from . import usage_data
 from .driver import LaunchRequest, SandboxDriver
-from .layout import (ProfileLayout, Runtime, box_dirs, fresh_install_state_dir, fresh_shared_sign_in_dir, hide_note,
-                     listed_names, new_private_entries, profile_grants)
+from .layout import (ProfileLayout, Runtime, box_dirs, clear_copy_names, clear_new_links, fresh_install_state_dir,
+                     fresh_shared_sign_in_dir, hide_note, listed_names, new_private_entries, profile_grants)
 from .managed import write_managed_scope
 from .proxy import Upstream
 from .settings_view import saved_policy
@@ -825,7 +825,14 @@ class Supervisor:
             return []
         self._private_looked = now
         try:
+            # A link or a file under the name of a folder Hermes writes copies into is taken out at this look
+            # (``layout.clear_copy_names``); the restart puts the folder and what hides it back under the name.
+            taken = await asyncio.to_thread(clear_copy_names, self.layout)
+            # A link under any other listed name that was not there at the start is taken out too. Nothing
+            # hid that name by a mount on it, so no restart follows.
+            await asyncio.to_thread(clear_new_links, self.layout, self._listed_private)
             new = await asyncio.to_thread(new_private_entries, self.layout.home, self._listed_private)
+            new = sorted({*new, *taken})
         except Exception:
             log.debug("the look for new credential files failed", exc_info=True)
             return []

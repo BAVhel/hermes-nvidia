@@ -2900,6 +2900,8 @@ def update_baseline_for_host_write(home, state_dir, *, files: Iterable[str] = ()
                        if where.plain_parents(rel) else (None, None))
         if entry is None:
             continue
+        if is_store and entry["type"] == "dir":  # a credential folder is known by being the same folder
+            entry["ino"] = getattr(_lstat(where.actual(rel)), "st_ino", None)
         entry["tier"] = old.get("tier", 1)
         entry.update({flag: True for flag, on in (("store", is_store), ("ref", old.get("ref"))) if on})
         if data is not None:

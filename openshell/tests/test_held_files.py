@@ -92,7 +92,7 @@ def test_hold_moves_the_files_into_one_folder_and_leaves_links_that_read_the_sam
     (layout.home / "mcp-tokens").mkdir()  # a credential folder: hidden by its own mount, never moved
     env_bytes, mode = (layout.home / ".env").read_bytes(), stat.S_IMODE((layout.home / ".env").stat().st_mode)
     linked = held.hold(layout.home, _names(layout, tmp_path), _take_out(layout))
-    assert set(linked) == {".env", "auth.json", ".op.env", "honcho.json"}
+    assert set(linked) == {".env", "auth.json", ".op.env", "auth.json.corrupt", "honcho.json"}
     folder = held.folder(layout.home)
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     # The files, and the launcher's own record of the names it linked (what the guard watches).
