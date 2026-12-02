@@ -880,6 +880,7 @@ out.buttons = {
   noCopyOlderLauncher: slim(cardOf({ open: true, rows: noCopyRows, unanswered: 1, incomplete: [], ...hbNothingElse }, withSwitch(on))),
   noCopyLink: slim(cardOf({ open: true, rows: [...noCopyRows, hbRow('link:scripts/large.sh', 'Link', 'scripts/large.sh', 'points outside the profile', { kind: 'link_outside', can_restore: false })], unanswered: 2, incomplete: [], no_copy: 'leave', ...hbNothingElse }, withSwitch(on))),
   turnsOff: slim(cardOf({ open: true, rows: [...noCopyRows, hbRow('prog:mcp_servers.notes', 'MCP server', 'notes', 'files it runs changed: notes_helper.py', { kind: 'program_changed', can_restore: false })], unanswered: 2, incomplete: [], no_copy: 'leave', ...hbNothingElse }, withSwitch(on))),
+  bytecodeOutside: slim(cardOf({ open: true, rows: [hbRow('prog:mcp_servers.weather', 'MCP server', 'weather', 'bytecode written in the sandbox', { kind: 'program_bytecode', can_restore: true })], unanswered: 1, incomplete: [], no_copy: 'leave', ...hbNothingElse }, withSwitch(on))),
   copy: { fixedOnly: P.T.handbackFixedOnly, fixedOnlyOff: P.T.handbackFixedOnlyOff, tips: P.T.handbackNoCopyTip }
 }
 out.layout = {

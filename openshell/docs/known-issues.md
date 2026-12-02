@@ -451,6 +451,14 @@ switch-off too.
 A `.venv` or a `node_modules` folder beside the server is part of the server's folder and is
 compared with it, up to 20,000 entries. A larger one is a row at every switch-off.
 
+Bytecode that Python wrote beside a server's, a hook's or a job's files while the sandbox was on
+is a row of its own, "bytecode written in the sandbox". Revert moves it out and leaves the
+server, the hook or the job on. Python writes it again.
+
+A Python MCP server that runs in the sandbox from a folder it can write to writes bytecode there:
+Hermes does not hand `PYTHONDONTWRITEBYTECODE` to a server. So this row can come at a switch-off
+where nothing was edited.
+
 For a server whose program sits at the top of the profile folder, the review compares the files
 at the top of the profile and nothing below. A file Hermes itself writes there in a session
 then counts as a change.

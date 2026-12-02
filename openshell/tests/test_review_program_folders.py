@@ -249,21 +249,6 @@ def test_bytecode_beside_a_changed_module_is_the_servers_one_row(box):
     assert found[ROW]["detail"] == f"files it runs changed: __pycache__/{bytecode_of(helper).name}, notes_helper.py"
 
 
-def test_bytecode_in_a_granted_folder_is_the_servers_row_and_nothing_outside_the_profile_is_moved(box):
-    home, state, project = box
-    entry, helper = server(project, home)
-    taken(home, state, writable=[project])
-    TH.put(bytecode_of(helper), b"bytecode made in the sandbox")
-    outside = TH.tree_bytes(project)
-    found = rows(home, state)
-    assert list(found) == [ROW] and found[ROW]["kind"] == "program_changed"
-    assert found[ROW]["detail"] == f"files it runs changed: __pycache__/{bytecode_of(helper).name}"
-    done = H.revert(home, state, "all")
-    assert done["reverted"] == [ROW] and done["turned_off"][0]["folder"] == str(project)
-    assert notes(home)["enabled"] is False and TH.tree_bytes(project) == outside
-    assert TH.held_dirs(state)[0].joinpath("files").is_dir() and not list(TH.held_dirs(state)[0].rglob("*.pyc"))
-
-
 # -- no row twice, and no row for nothing -------------------------------------------------------------
 
 @pytest.mark.parametrize("where, changed, row_id", [

@@ -26,6 +26,7 @@ when the sandbox was switched on, and compares the home with it before the profi
   record holds the sha256 of every file there, in the profile and in the folders granted with
   write access. A server whose folder differs is one row, and a revert turns that server off; no file is moved.
   The same holds for a shell hook (a revert takes its approval out) and for a cron job (a revert pauses it).
+  Bytecode alone beside such files is a row of its own: a revert moves it to the held folder, the entry stays on.
 * ``update_baseline_for_host_write``  after the launcher itself wrote a file or a config key for the user.
 * ``remember_kept`` / ``kept``  what the user kept at a hand-back, for as long as it is still in the home.
 * ``stamp``          a cheap token of the watched files, for a status that is polled: it changes when the list may.
@@ -244,6 +245,8 @@ PROGRAM_BYTES = 256 * 1024 * 1024  # bytes of files that one look reads in progr
 PROGRAM_NAMES_SHOWN = 2         # changed files a row names before it counts the rest
 TOO_MANY = "too many files to compare"
 BYTECODE = "__pycache__"        # the folder Python writes compiled modules into, beside their sources
+PROGRAM_MOVE_LOOKS = 400_000    # path parts one revert looks at on the way to the bytecode it moves out
+TOO_MANY_TO_MOVE = "too many files to move"
 
 
 def host_written_trees() -> tuple:
@@ -2306,13 +2309,15 @@ class _Diff:
         """The row of one entry of the record, or None when its folders hold what the record holds of them. A
         folder that either look cut short (``cut``), and an entry that names more than is followed, count as
         changed and say ``TOO_MANY``; so does a folder that cannot be told (a link on the way). Bytecode
-        (``BYTECODE``) that is gone is no difference: it runs nothing. When nothing differs but bytecode in the
-        profile, the row is one of bytecode alone: a revert moves those files out and leaves the entry on. An
-        entry that a revert turned off (``off``) is answered and is no row again."""
+        (``BYTECODE``) that is gone is no difference: it runs nothing. When nothing differs but bytecode, in the
+        profile or in a folder outside it, the row is one of bytecode alone: a revert moves those files out and
+        leaves the entry on. Outside the profile only a file counts as bytecode: a link or anything else below
+        ``BYTECODE`` is a difference like every other. An entry that a revert turned off (``off``) is answered
+        and is no row again."""
         if entry.get("off"):
             return None
         section, name = str(entry["section"]), str(entry["name"])
-        names, held, state, where = [], [], [], None
+        names, held, outside, state, where = [], [], [], [], None
         too_many, unknown, plain = bool(entry.get("cut")), False, False
         for path in entry["folders"][:PROGRAM_FOLDERS_MAX]:
             was = recorded.get(path) if isinstance(recorded.get(path), dict) else {"unknown": True}
@@ -2339,6 +2344,8 @@ class _Diff:
                     names.append(item)
                     if bytecode and rel is not None:
                         held.append(rel)
+                    elif bytecode and not str(new[item]).startswith(("link", "other")):
+                        outside.append((path, item))
                     else:
                         plain = True
             if differs and where is None:
@@ -2358,7 +2365,8 @@ class _Diff:
         return _row(f"prog:{key}", kind, PROGRAM_SECTIONS.get(section, "Program"), _short(name, 60), detail,
                     state=state, can_restore=kind == "program_bytecode", program=key,
                     path=tuple(entry.get("path") or (section, name)), folder=where,
-                    held=held if kind == "program_bytecode" else [])
+                    held=held if kind == "program_bytecode" else [],
+                    outside=outside if kind == "program_bytecode" else [])
 
     def tier2(self) -> dict:
         known, skills = set(self.before) | set(self.now), set()
@@ -2468,6 +2476,10 @@ class _Revert:
         self.relink: dict[str, str] = {}  # links the profile had at switch-on that could not be made again
         self.missing: set[str] = set()   # files the profile had that are not back: no copy of them was kept
         self.turned_off: list[dict] = []  # entries that were turned off: the files they run changed
+        self.look: Optional[_Programs] = None  # the looks of this revert on the way to bytecode outside the profile
+        self.outside: Optional[Path] = None  # where such bytecode is held, each file under its number
+        self.outside_count = 0
+        self.partly: dict[str, list] = {}    # such files by row, as they leave their folders
 
     def _held(self) -> Path:
         if self.dir is None:
@@ -3287,16 +3299,89 @@ class _Revert:
         return data, done, passed
 
     def bytecode(self, row: dict) -> None:
-        """A row of bytecode alone: each such file leaves the profile for the held folder, as any file a revert
-        takes out does (``_hold``), and the folder it came in goes with it when that leaves it empty. The entry
-        stays as it is: Python writes the bytecode again from the sources, which did not change."""
+        """A row of bytecode alone: each such file leaves its folder for the held folder, and the folder it came
+        in goes with it when that leaves it empty. A file in the profile goes as any file a revert takes out
+        does (``_hold``). A file in a folder outside the profile goes there under a number (``_hold_outside``),
+        and the index names each under the row from its move on: ``outside``, a list of ``{"held", "folder",
+        "name"}``. The server, the hook or the job stays as it is: Python writes the bytecode again from the
+        sources, which did not change."""
         held = None
         for rel in row["_held"]:
             if not self.home.plain_parents(rel):
                 return self._skip(row, "a link is in the way")
             held = self._hold(rel) or held
             self._prune(rel)
-        self._done(row, "held", True, held=os.path.dirname(held) if held else None)
+        moved: list = []
+        if row.get("_outside"):
+            if self.look is None:
+                roots = self.found.base["programs"].get("roots")
+                self.look = _Programs(self.home, roots[1:] if isinstance(roots, list) else [], lambda key: False)
+                self.look.entries = PROGRAM_MOVE_LOOKS
+            self.partly[row["id"]] = moved
+            for folder, item in row["_outside"]:
+                name = self._hold_outside(folder, item)
+                if name:
+                    moved.append({"held": name, "folder": folder, "name": item})
+                    self.entries.setdefault(row["id"], _public(row))["outside"] = moved
+            for folder in dict.fromkeys(folder for folder, _ in row["_outside"]):  # also where a file was gone
+                self._prune_outside(folder, [item for where, item in row["_outside"] if where == folder])
+        self._done(row, "held", True, held=os.path.dirname(held) if held else None, outside=moved or None)
+
+    def _hold_outside(self, folder: str, item: str) -> Optional[str]:
+        """Move the file *item* of the program folder *folder*, which is outside the profile, into the held
+        folder, and return where it went: ``outside/<number>``. The number is the launcher's own, so no name in
+        that folder decides where a file lands; the index keeps the folder and the name. None when the file is
+        gone. The path is looked at part by part from the granted folder down (``_Programs.kind``): with a link
+        on the way, or a link at its end, nothing is moved, read or removed, and the row is left. One revert
+        spends ``PROGRAM_MOVE_LOOKS`` such looks at most."""
+        path = os.path.join(folder, *item.split("/"))
+        kind = self.look.kind(path)
+        if kind == "absent":
+            return None
+        if kind == "dir":
+            raise IsADirectoryError(path)
+        if kind != "file":
+            raise _NotHeld(TOO_MANY_TO_MOVE if kind == "cut" else "a link is in the way")
+        self._go()
+        if self.outside is None:
+            self.outside = _private_dir(self._held(), "outside")
+        self.outside_count += 1
+        target = self.outside / f"{self.outside_count:06d}"
+        try:
+            _replace(path, target)
+        except OSError as exc:
+            if not _other_volume(exc):
+                raise
+            # The held folder is on another volume: the file is copied, the copy is checked, and only then
+            # does it leave its folder.
+            self._copy_out(path, target)
+        _tighten(target)
+        return f"outside/{target.name}"
+
+    def _prune_outside(self, folder: str, items: list) -> None:
+        """Remove the folders the bytecode *items* of the program folder *folder* came in, the deepest first,
+        where they are empty and the record holds no file below them. The program folder itself stays, and so
+        does whatever is no real folder."""
+        recorded = self.found.base["programs"]["folders"].get(folder)
+        had: set = set()
+        for name in (recorded.get("files") if isinstance(recorded, dict) else None) or ():
+            above = name.rpartition("/")[0]
+            while above and above not in had:
+                had.add(above)
+                above = above.rpartition("/")[0]
+        empty: set = set()
+        for name in items:
+            above = name.rpartition("/")[0]
+            while above and above not in had and above not in empty:
+                empty.add(above)
+                above = above.rpartition("/")[0]
+        for above in sorted(empty, key=len, reverse=True):  # a folder is listed after every folder below it
+            path = os.path.join(folder, *above.split("/"))
+            if self.look.kind(path) != "dir":
+                continue
+            self._go()
+            with suppress(OSError):
+                os.rmdir(path)  # an empty folder only
 
     def turn_off(self, rows: list[dict]) -> None:
         """The entries of *rows*, each turned off with the switch Hermes has for it: ``enabled: false`` in the
@@ -3520,7 +3605,9 @@ class _Revert:
         for row in of("folder_"):
             self._try(self.folder, row)
         reverted = [row["id"] for row in rows if row["id"] in self.results]
-        self._end(reverted)
+        # A row that ended after some of its bytecode had left a folder outside the profile stays in the index,
+        # pending: the index alone says where those files came from.
+        self._end(reverted + [row_id for row_id, moved in self.partly.items() if moved and row_id not in reverted])
         return {"open": True, "reverted": reverted, "skipped": self.skipped, "left": sorted(self.left),
                 **({"unreverted": sorted(self.unreverted)} if self.unreverted else {}),
                 **({"reinstall": sorted(self.reinstall)} if self.reinstall else {}),
