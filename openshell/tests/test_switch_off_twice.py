@@ -48,16 +48,24 @@ GAPS = [0.0, 1.0, 4.0]  # seconds between two commands; the launcher stays up 5 
 
 
 class Markers:
-    """Core's marker module. It notes who marks the profile and who clears the marker."""
+    """Core's marker module. It notes who marks the profile and who clears the marker.
+
+    ``lock`` is held over every call to core and over each look these tests take at the marker themselves
+    (``World.marked``, and the watcher's look in the ``world`` fixture). The launcher, the commands and the
+    tests' own threads share one process here, and Windows does not remove or replace a file that another
+    thread has open: a marker cleared during a look of ``Unowned`` raised ``PermissionError``. Under the lock
+    a look of the watcher is also one moment: what it answered and the marker it is noted with are the same."""
 
     def __init__(self, world):
-        self.world, self.core = world, CORE_MARKERS()
+        self.world, self.core, self.lock = world, CORE_MARKERS(), threading.RLock()
 
     def run_elsewhere(self, profile, *, root=None):
-        return self.core.run_elsewhere(profile, root=root)
+        with self.lock:
+            return self.core.run_elsewhere(profile, root=root)
 
     def mark_profile_run_elsewhere(self, profile, plugin, *, root=None):
-        entry = self.core.mark_profile_run_elsewhere(profile, plugin, root=root)
+        with self.lock:
+            entry = self.core.mark_profile_run_elsewhere(profile, plugin, root=root)
         self.world.marks.append(self.world.who())
         self.world.sandbox_at_mark.append(self.world.sandbox_runs())
         self.world.note("marks the profile")
@@ -65,7 +73,8 @@ class Markers:
 
     def clear_profile_run_elsewhere(self, profile, plugin, *, root=None):
         there = self.world.sandbox_runs()
-        had = self.core.clear_profile_run_elsewhere(profile, plugin, root=root)
+        with self.lock:
+            had = self.core.clear_profile_run_elsewhere(profile, plugin, root=root)
         if had:
             self.world.sandbox_at_clear.append(there)
         self.world.note("clears the marker" if had else "finds no marker to clear")
@@ -286,7 +295,8 @@ class World:
         """The profile's service definition goes, then its marker, in the order of a switch-off, while the
         launcher is alive and nobody has ended its sandbox."""
         LS.remove_definition(self.layout)
-        self.markers.core.clear_profile_run_elsewhere(self.layout.name, SW.PLUGIN_ID, root=self.layout.root)
+        with self.markers.lock:
+            self.markers.core.clear_profile_run_elsewhere(self.layout.name, SW.PLUGIN_ID, root=self.layout.root)
         self.note("the definition and the marker are gone", "someone")
 
     def launcher_alive(self) -> bool:
@@ -316,7 +326,8 @@ class World:
 
     def marked(self) -> bool:
         """Whether Hermes on this computer is kept from the profile, by core's own answer."""
-        return self.markers.core.run_elsewhere(self.layout.name, root=self.layout.root) is not None
+        with self.markers.lock:
+            return self.markers.core.run_elsewhere(self.layout.name, root=self.layout.root) is not None
 
     def in_a_thread(self, name: str) -> dict:
         """A second terminal: ``turn_off_here`` in a thread named *name*. Its answer or its error lands in the
@@ -391,9 +402,10 @@ def world(env, tmp_path, monkeypatch, capsys):  # noqa: F811
 
     def cut_off(layout, *more, **how):
         """The plugin's own answer. Each look of the launcher's watcher is noted with what it could find."""
-        found = look(layout, *more, **how)
-        if threading.current_thread().name == "launcher":
-            made.looks.append((made.sandbox_runs(), made.marked()))
+        with made.markers.lock:
+            found = look(layout, *more, **how)
+            if threading.current_thread().name == "launcher":
+                made.looks.append((made.sandbox_runs(), made.marked()))
         return found
 
     monkeypatch.setattr(S, "_health", answers)
