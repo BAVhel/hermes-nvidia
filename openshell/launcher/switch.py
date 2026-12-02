@@ -1321,17 +1321,37 @@ def install_again(rels: list) -> str:
             "those servers again.")
 
 
+# For each kind of entry a revert turns off, by the label of its row: the entry in a sentence, several of them,
+# and how one and how several are turned on again.
+_TURNED_ON = {
+    "MCP server": ("the MCP server", "MCP servers", "turn the server on in the MCP settings",
+                   "turn the servers on in the MCP settings"),
+    "Shell hook": ("the shell hook", "shell hooks", "approve the hook again when Hermes asks in a terminal",
+                   "approve the hooks again when Hermes asks in a terminal"),
+    "Cron job": ("the cron job", "cron jobs", "turn the job on with `hermes cron resume {job}`",
+                 "turn each job on with `hermes cron resume <id>`"),
+}
+
+
 def entries_off(items: list) -> str:
     """What a revert says about the entries it turned off because files they run changed in the sandbox
-    (``turned_off`` in the revert's answer). One entry is named with the folder to look at; several are named,
-    three at most."""
-    shown = [_cut(item.get("name")) for item in items]
-    if len(shown) == 1:
-        return (f"Turned off the MCP server {shown[0]}. Files it runs changed in the sandbox: look at them in "
-                f"{items[0].get('folder')}, then turn the server on in the MCP settings.")
-    listed = ", ".join(shown[:3]) + (f" and {len(shown) - 3} more" if len(shown) > 3 else "")
-    return (f"Turned off {len(shown)} MCP servers: {listed}. Files they run changed in the sandbox: look at them, "
-            "then turn the servers on in the MCP settings.")
+    (``turned_off`` in the revert's answer): one sentence pair for each kind of entry. One entry is named with
+    the folder to look at; several are named, three at most."""
+    kinds: dict = {}
+    for item in items:
+        kinds.setdefault(item.get("label") if item.get("label") in _TURNED_ON else "MCP server", []).append(item)
+    said = []
+    for label, group in kinds.items():
+        one, several, on, on_several = _TURNED_ON[label]
+        shown = [_cut(item.get("name")) for item in group]
+        if len(shown) == 1:
+            said.append(f"Turned off {one} {shown[0]}. Files it runs changed in the sandbox: look at them in "
+                        f"{group[0].get('folder')}, then {on.format(job=_cut(group[0].get('job') or ''))}.")
+            continue
+        listed = ", ".join(shown[:3]) + (f" and {len(shown) - 3} more" if len(shown) > 3 else "")
+        said.append(f"Turned off {len(shown)} {several}: {listed}. Files they run changed in the sandbox: look at "
+                    f"them, then {on_several}.")
+    return " ".join(said)
 
 
 def not_reviewed(error: str) -> str:

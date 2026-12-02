@@ -28,7 +28,7 @@ The page lists the changes under "Changed in the sandbox" with two buttons:
 
 | Button | What it does |
 |---|---|
-| **Revert and turn off** | Puts every listed change back as it was at switch-on. An MCP server whose files changed is turned off instead: its files stay as they are. The sandbox's versions are kept in `openshell/<profile>/handback/held`. |
+| **Revert and turn off** | Puts every listed change back as it was at switch-on. An MCP server, a shell hook or a cron job whose files changed is turned off instead: its files stay as they are. The sandbox's versions are kept in `openshell/<profile>/handback/held`. |
 | **Keep and turn off** | Leaves the changes as they are. |
 
 While the list has no answer, the switch itself does not turn the sandbox off.
@@ -57,6 +57,8 @@ hermes -p sbtest sandbox handback
 | Programs in `bin`, `lsp/bin` and `node/bin`, and a program that a setting names | One row each | Moves a new program out, puts a changed one back |
 | An MCP server install in `mcp-installs`, new or changed | One row for the install | Moves the install out. A changed one is not put back: install that server again. |
 | The files an MCP server runs: the folder of its program, its `cwd`, a folder that a flag such as `--directory` names or that `python` or `node` is given to run, and the folders its `env` lists in `PATH`, `PYTHONPATH` and `NODE_PATH`, in the profile and in a folder you added with write access | One row for the server ("files it runs changed") | Turns the server off (`enabled: false` in `config.yaml`) and leaves its files as they are. Look at them, then turn the server on in the MCP settings. |
+| The files a shell hook runs: the folder of each file its command names, by the same rules. Files in `hooks` and `scripts` keep their own rows. | One row for the hook ("files it runs changed") | Takes the hook's approval out of `shell-hooks-allowlist.json` and leaves its files as they are. Look at them, then approve the hook again when Hermes asks in a terminal. |
+| The files a cron job runs: its `workdir`, and the folder of its interpreter and of its script when the job names them by a full path. Files in `scripts` keep their own rows. | One row for the job ("files it runs changed") | Pauses the job and leaves its files as they are. Look at them, then run `hermes cron resume <id>`. |
 | Bytecode alone (`__pycache__`) beside an MCP server's files in the profile | One row for the server ("bytecode written in the sandbox") | Moves the bytecode out. The server stays on. |
 | A setting in `config.yaml`: an MCP server, a shell hook, a secret source, a provider, the model, the browser, delegation and every other key that is not in the list below | One row each | Puts each back as it was at switch-on |
 | The settings in the list below | A count ("Also changed: N other settings") | Nothing. They are counted but not reverted. |
@@ -171,6 +173,7 @@ The launcher records the folder as it is.
   of a file without a copy. Revert removes the link and names the file, which is not put back.
 - A watched folder with more than 50,000 files is one row, "too many files to compare".
   Revert takes out every file in it that was not there at switch-on.
+- The same limits hold for the files a shell hook and a cron job run.
 - The files an MCP server runs are read up to 5,000 entries a folder, 8 folders a server and
   256 MB in all, and no copy is kept. Past a limit the server's row says "too many files to
   compare", and Revert turns the server off.

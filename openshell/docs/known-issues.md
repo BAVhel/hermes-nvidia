@@ -426,12 +426,22 @@ A folder that an argument names is compared in two cases. One is the value of `-
 `--project`, `--cwd`, `--prefix`, `--dir` or `-C`. The other is the first argument of `python`,
 `py`, `node`, `bun` or `deno` that is no option, when it names a folder.
 
+The same is compared for a shell hook: the folder of each file its command names. For a cron job
+it is the job's `workdir`, and the folder of its interpreter and of its script when the job names
+them by a full path. Revert takes the hook's approval out of `shell-hooks-allowlist.json` and
+pauses the job.
+
+Revert cannot turn a shell hook off while `hooks_auto_accept` is on in `config.yaml`: Hermes then
+runs every hook without its approval. The hook's row is left as it is. The same holds for a
+Hermes that was started with `--accept-hooks` or with `HERMES_ACCEPT_HOOKS` set.
+
 The review does not compare:
 
 - files a server loads from outside those folders: a `node_modules` folder further up, data
   files, a folder that any other argument names (the folders a filesystem server works in);
 - a folder you add while the sandbox is on, until the next switch-on;
-- the files a shell hook or a cron job's script loads from outside `hooks` and `scripts`.
+- files a shell hook or a cron job's script loads from a folder that no setting of the hook or
+  the job names.
 
 A folder with more than 5,000 entries, a server with more than 8 such folders, and more than
 256 MB in all are not read. The server's row then says "too many files to compare" at every

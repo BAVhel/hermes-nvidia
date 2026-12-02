@@ -25,6 +25,7 @@ when the sandbox was switched on, and compares the home with it before the profi
   names with a flag such as ``--directory`` or hands to an interpreter, the search paths in its ``env``): the
   record holds the sha256 of every file there, in the profile and in the folders granted with
   write access. A server whose folder differs is one row, and a revert turns that server off; no file is moved.
+  The same holds for a shell hook (a revert takes its approval out) and for a cron job (a revert pauses it).
 * ``update_baseline_for_host_write``  after the launcher itself wrote a file or a config key for the user.
 * ``remember_kept`` / ``kept``  what the user kept at a hand-back, for as long as it is still in the home.
 * ``stamp``          a cheap token of the watched files, for a status that is polled: it changes when the list may.
@@ -218,7 +219,11 @@ INDEX_NESTING = 64              # levels of lists and mappings in a job record t
 # An MCP server runs more than the file its setting names: the modules beside that file, in its ``cwd`` and in the
 # folders its ``env`` puts on a search path. The record holds what each such folder contains where the sandbox can
 # write it (``_program_record``), and an entry whose folder differs at the review is one row (``_Diff._programs``).
-PROGRAM_SECTIONS = {"mcp_servers": "MCP server"}  # the settings whose entries are compared this way: their label
+# The same holds for a shell hook (the files its command text names) and for a cron job (its ``workdir``, and its
+# interpreter and its script where the job names them by a full path): ``_program_entries``.
+PROGRAM_SECTIONS = {"mcp_servers": "MCP server", "hooks": "Shell hook", "cron": "Cron job"}  # their labels
+PAUSED_REASON = "files it runs changed in the sandbox"  # what a job says that a revert paused
+HOOKS_ACCEPTED = "hooks_auto_accept is on: Hermes runs every shell hook without its approval"
 PROGRAM_PATH_VARS = ("PATH", "PYTHONPATH", "NODE_PATH")  # the names in an entry's ``env`` that list folders
 # An argument names the folder a program runs from in two ways, and both are followed (``_Programs.folders_of``):
 # as the value of one of these flags (``--flag <folder>`` or ``--flag=<folder>``), and as the first argument that
@@ -1548,7 +1553,8 @@ class _Programs:
         return path if path is not None and self.root_of(path) is not None else None
 
     def folders_of(self, entry: Any) -> tuple[list, bool]:
-        """``(folders, cut)`` for the settings of one MCP server: the folders it runs from that the sandbox can
+        """``(folders, cut)`` for the settings of one MCP server, or of a shell hook or a cron job put as one
+        (``_hook_settings``, ``_job_settings``): the folders it runs from that the sandbox can
         write, in the order the settings name them. These are its ``cwd``, the folder of each file its
         ``command`` and its ``args`` name, a folder an argument names in one of two ways (``_roles``), and the
         folders its ``env`` lists under ``PROGRAM_PATH_VARS``. A relative argument is taken from the last folder
@@ -1696,26 +1702,118 @@ class _Programs:
         return {"files": states}
 
 
-def _program_record(home: _Home, doc: Optional[dict], writable: Iterable, covered) -> dict:
+def _hook_settings(command: str) -> Optional[dict]:
+    """A shell hook's command text as the settings of a program: its first word is the command and the others
+    are its arguments, split as a shell splits them. None for a text that is not followed: longer than
+    ``PROGRAM_TEXT_MAX``, or of more than one line."""
+    if len(command) > PROGRAM_TEXT_MAX or "\n" in command:
+        return None
+    try:
+        words = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        words = command.split()
+    return {"command": words[0], "args": words[1:]} if words else None
+
+
+def _job_settings(job: dict) -> dict:
+    """A cron job as the settings of a program: its ``workdir`` is the folder it starts in, its interpreter is
+    the command, and its scripts are arguments where the job names them by a full path. A script that is named
+    in any other way is a file of ``scripts``, which the review compares file by file."""
+    full = [text for text in (job.get("script"), job.get("monitor_script"))
+            if isinstance(text, str) and (text.startswith(("/", "~", "\\")) or ":" in text[:3])]
+    return {"cwd": job.get("workdir"), "command": job.get("interpreter"), "args": full}
+
+
+def _program_entries(doc: Optional[dict], jobs: Optional[list]):
+    """``(key, entry, settings)`` for every MCP server and shell hook of the settings *doc* and every cron job of
+    *jobs*: the key it has in a record, what the record keeps to name it and to turn it off, and the settings
+    its folders are read from (``_Programs.folders_of``). A hook is named as its approval names it: by its
+    event and its command text."""
+    servers = (doc or {}).get("mcp_servers")
+    for name, entry in (servers.items() if isinstance(servers, dict) else ()):
+        yield f"mcp_servers.{name}", {"section": "mcp_servers", "name": str(name)}, entry
+    hooks = (doc or {}).get("hooks")
+    for event, specs in (hooks.items() if isinstance(hooks, dict) else ()):
+        for index, spec in enumerate(specs if isinstance(specs, list) else ()):
+            command = spec.get("command") if isinstance(spec, dict) else None
+            if isinstance(command, str) and command.strip():
+                command = command.strip()
+                yield (f"hooks.{event}.{index}",
+                       {"section": "hooks", "name": f"{event}: {command}"[:200], "event": str(event),
+                        "command": command[:PROGRAM_TEXT_MAX], "path": ["hooks", str(event)]},
+                       _hook_settings(command))
+    for index, job in enumerate(jobs or []):
+        job_id = _job_id(job, index)
+        yield (f"cron.{job_id}", {"section": "cron", "name": str(job.get("name") or job_id)[:200], "job": job_id,
+                                  "path": ["cron", job_id]}, _job_settings(job))
+
+
+def _without_approvals(data: Optional[bytes], pairs: set) -> tuple[Optional[bytes], bool]:
+    """``(bytes, readable)``: the hook approvals file *data* without the approvals of the hooks *pairs* (event
+    and command text). The bytes are None when it holds none of them. *readable* is False when *data* is no
+    approvals file as Hermes writes it: nothing is made from it then."""
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+        approvals = doc["approvals"]
+        if not isinstance(approvals, list):
+            return None, False
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return None, False
+    kept = [item for item in approvals
+            if not (isinstance(item, dict) and isinstance(item.get("event"), str)
+                    and isinstance(item.get("command"), str) and (item["event"], item["command"]) in pairs)]
+    if len(kept) == len(approvals):
+        return None, True
+    doc["approvals"] = kept
+    try:
+        return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8"), True
+    except (TypeError, UnicodeEncodeError):  # keys that do not sort, or half of a surrogate pair in some value
+        return json.dumps(doc, indent=2).encode("ascii"), True
+
+
+def _jobs_paused(parsed: Optional[tuple], ids: set) -> tuple[Optional[bytes], set]:
+    """``(bytes, there)`` for a jobs file (``_parse_jobs``) with the jobs *ids* paused the way ``hermes cron
+    pause`` leaves a job: not enabled, in the state ``paused``, with the time and ``PAUSED_REASON``. *there*:
+    those of *ids* that the file holds. The bytes are None when none of them is there to run."""
+    if parsed is None:
+        return None, set()
+    doc, jobs = parsed
+    there, paused = set(), False
+    for index, job in enumerate(jobs):
+        job_id = _job_id(job, index)
+        if job_id not in ids:
+            continue
+        there.add(job_id)
+        if _runnable(job):
+            job.update(enabled=False, state="paused", paused_at=datetime.now().astimezone().isoformat(),
+                       paused_reason=PAUSED_REASON)
+            paused = True
+    if not paused:
+        return None, there
+    whole = doc if isinstance(doc, dict) else jobs
+    try:
+        return json.dumps(whole, indent=2, ensure_ascii=False).encode("utf-8"), there
+    except UnicodeEncodeError:  # half of a surrogate pair in some value: written escaped, as it was read
+        return json.dumps(whole, indent=2).encode("ascii"), there
+
+
+def _program_record(home: _Home, doc: Optional[dict], jobs: Optional[list], writable: Iterable, covered) -> dict:
     """What a record holds of the folders the configured programs run from. ``roots``: where the sandbox can
     write (the profile, then the folders granted with write access). ``entries``: for each entry of
-    ``PROGRAM_SECTIONS`` that runs from such a folder (``PROGRAM_ENTRIES_MAX`` at most) its section, its name
+    ``_program_entries`` that runs from such a folder (``PROGRAM_ENTRIES_MAX`` at most) its section, its name
     and its folders, with ``cut`` when it names more than is followed. ``folders``: what each of those folders
     held (``_Programs.state``). Nothing is copied."""
     look = _Programs(home, writable, covered)
     entries: dict = {}
-    for section in PROGRAM_SECTIONS:
-        named = (doc or {}).get(section)
-        for name, entry in (named.items() if isinstance(named, dict) else ()):
-            if len(entries) >= PROGRAM_ENTRIES_MAX:
-                break
-            try:
-                folders, cut = look.folders_of(entry)
-            except Exception:  # its settings cannot be walked: what it runs from cannot be told
-                folders, cut = [], True
-            if folders or cut:
-                entries[f"{section}.{name}"] = {"section": section, "name": str(name), "folders": folders,
-                                                **({"cut": True} if cut else {})}
+    for key, entry, settings in _program_entries(doc, jobs):
+        if len(entries) >= PROGRAM_ENTRIES_MAX:
+            break
+        try:
+            folders, cut = look.folders_of(settings)
+        except Exception:  # its settings cannot be walked: what it runs from cannot be told
+            folders, cut = [], True
+        if folders or cut:
+            entries[key] = {**entry, "folders": folders, **({"cut": True} if cut else {})}
     folders = {path: look.state(path) for entry in entries.values() for path in entry["folders"]}
     return {"roots": look.roots, "entries": entries, "folders": folders}
 
@@ -1757,7 +1855,7 @@ def take_baseline(home, state_dir, *, replace: bool = False, case_insensitive: O
         jobs.setdefault(_job_id(job, index), _payload(job))
     rowed = {where.fold(rel) for rel, entry in scan.manifest.items() if entry.get("tier") == 1}
     try:
-        programs = _program_record(where, scan.config, writable, rowed.__contains__)
+        programs = _program_record(where, scan.config, scan.jobs, writable, rowed.__contains__)
     except Exception as exc:  # never in the way of a switch-on: the record then holds no program folder
         log.warning("hand-back: the folders the configured programs run from could not be recorded (%s)",
                     _cause(exc))
@@ -2256,8 +2354,9 @@ class _Diff:
                       + (f" and {more} more" if more > 0 else ""))
         # A revert puts no file of a changed program folder back: it turns the entry off. Bytecode it moves out.
         return _row(f"prog:{key}", kind, PROGRAM_SECTIONS.get(section, "Program"), _short(name, 60), detail,
-                    state=state, can_restore=kind == "program_bytecode", program=key, path=(section, name),
-                    folder=where, held=held if kind == "program_bytecode" else [])
+                    state=state, can_restore=kind == "program_bytecode", program=key,
+                    path=tuple(entry.get("path") or (section, name)), folder=where,
+                    held=held if kind == "program_bytecode" else [])
 
     def tier2(self) -> dict:
         known, skills = set(self.before) | set(self.now), set()
@@ -3272,6 +3371,114 @@ class _Revert:
             log.warning("hand-back: the record could not take the entries that were turned off (%s): their rows "
                         "are listed again", _cause(exc))
 
+    def hooks_off(self, rows: list[dict]) -> None:
+        """The shell hooks of *rows*, each turned off by taking its approval out of ``ALLOWLIST``: Hermes runs a
+        hook only while that file names its event and its command text. The file is edited as the other shared
+        files are (one look, ``_SAVE_TRIES`` tries, one rename), after the rows that put it back. While the
+        settings accept every hook without its approval (``hooks_auto_accept``), no edit of that file turns a
+        hook off: the rows are left, and the reason says so. No file a hook runs is moved or changed."""
+        if not rows:
+            return
+        entries = self.found.base["programs"]["entries"]
+        pairs = {(str(entries[row["_program"]].get("event")), str(entries[row["_program"]].get("command")))
+                 for row in rows}
+        settings = self._look(CONFIG)
+        doc = _parse_config(settings[1]) if settings[0] == "file" and settings[1] is not None else None
+        if settings[0] != "absent" and doc is None:
+            return self._skip(rows, "config.yaml cannot be read")
+        accept = (doc or {}).get("hooks_auto_accept", False)
+        if accept is True or (isinstance(accept, str) and accept.strip().lower() in ("1", "true", "yes", "on")):
+            return self._skip(rows, HOOKS_ACCEPTED)
+        path = self.home.actual(ALLOWLIST)
+        was = self.found.before.get(self.home.fold(ALLOWLIST), (ALLOWLIST, _ABSENT))[1]
+        for _ in range(_SAVE_TRIES):
+            seen = self._look(ALLOWLIST)
+            if seen[0] == "absent":
+                break  # no approval is kept: no hook runs
+            if seen[0] != "file":
+                return self._skip(rows, "a link is in the way")
+            data, readable = _without_approvals(seen[1], pairs)
+            if not readable:
+                return self._skip(rows, f"{ALLOWLIST} cannot be edited")
+            if data is None:
+                break
+            # The held folder keeps the approvals as the sandbox left them: the first file this revert replaced.
+            first = self.dir is None or not os.path.lexists(self.dir / "files" / ALLOWLIST)
+            if self._swap(ALLOWLIST, seen, data, self._mode_for(was, path), hold=first):
+                break
+        else:
+            return self._skip(rows, SAVED_MEANWHILE.format(ALLOWLIST))
+        self._record_file_off(rows, ALLOWLIST, lambda copy: _without_approvals(copy, pairs)[0])
+        for row in rows:
+            self._done(row, "turned_off", False)
+            self.turned_off.append({"id": row["id"], "label": row["label"], "name": row["name"],
+                                    "folder": row.get("_folder")})
+
+    def jobs_off(self, rows: list[dict]) -> None:
+        """The cron jobs of *rows*, each paused as ``hermes cron pause`` pauses a job (``_jobs_paused``), under
+        the lock of the jobs file and after the rows that put jobs back: a job that came back from the record
+        is paused as well. A job that is not in the file runs nothing and needs no edit. No file a job runs is
+        moved or changed. ``turned_off`` in the answer names the jobs the file holds, each with its id."""
+        if rows:
+            with self._jobs_locked():
+                self._pause_jobs(rows)
+
+    def _pause_jobs(self, rows: list[dict]) -> None:
+        entries = self.found.base["programs"]["entries"]
+        ids = {row["id"]: str(entries[row["_program"]].get("job")) for row in rows}
+        wanted, there, made = set(ids.values()), set(), (None, None)
+        path = self.home.actual(JOBS)
+        was = self.found.before.get(self.home.fold(JOBS), (JOBS, _ABSENT))[1]
+        for _ in range(_SAVE_TRIES):
+            seen = self._look(JOBS)
+            if seen[0] == "absent":
+                break  # no jobs file: no job runs
+            parsed = _parse_jobs(seen[1]) if seen[0] == "file" else None
+            if parsed is None:
+                return self._skip(rows, "cron/jobs.json cannot be edited")
+            data, there = _jobs_paused(parsed, wanted)
+            if data is None or self._swap(JOBS, seen, data, self._mode_for(was, path)):
+                made = (seen[1], data)
+                break
+        else:
+            return self._skip(rows, SAVED_MEANWHILE.format(JOBS))
+        recorded = self.found.base["cron"].get("jobs") or {}
+        for job_id in wanted:
+            if isinstance(recorded.get(job_id), dict):
+                recorded[job_id]["enabled"] = False
+        # A copy that held the bytes the file held gets the bytes the file got: the two stay the same.
+        self._record_file_off(rows, JOBS, lambda copy: made[1] if copy == made[0]
+                              else _jobs_paused(_parse_jobs(copy), wanted)[0])
+        for row in rows:
+            if ids[row["id"]] in there:
+                self._done(row, "turned_off", False)
+                self.turned_off.append({"id": row["id"], "label": row["label"], "name": row["name"],
+                                        "folder": row.get("_folder"), "job": ids[row["id"]]})
+            else:
+                self._done(row, "not_configured", False)
+
+    def _record_file_off(self, rows: list[dict], rel: str, edit) -> None:
+        """Note in the record that the entries of *rows* are off. Its copy of the shared file *rel* gets the
+        edit the file got (*edit*: the copy's bytes to the new ones, None for no change), so a later revert that
+        puts the file back from the copy leaves them off, and the file reads as it was recorded. Each entry is
+        marked, so its folders give no second row. When the record cannot be written the entries are off all
+        the same, and a later look lists their rows again."""
+        try:
+            base = self.found.base
+            name, entry = self.found.before.get(self.home.fold(rel), (rel, _ABSENT))
+            copy = _read_bytes(self.store / "base" / name) if entry.get("copy") else b""
+            if copy and hashlib.sha256(copy).hexdigest() == entry.get("sha256"):
+                new = edit(copy)
+                if new is not None:
+                    _write(self.store / "base" / name, new)
+                    entry.update(size=len(new), sha256=hashlib.sha256(new).hexdigest())
+            for row in rows:
+                base["programs"]["entries"][row["_program"]]["off"] = True
+            _write_json(self.store / "baseline.json", base)
+        except Exception as exc:
+            log.warning("hand-back: the record could not take the entries that were turned off (%s): their rows "
+                        "are listed again", _cause(exc))
+
     def _try(self, call, rows) -> None:
         """Run one step; one that fails (a file held open or read-only, a value that cannot be written back) or
         that the caller stopped waiting for skips its rows and leaves the other steps to go on."""
@@ -3302,7 +3509,12 @@ class _Revert:
         self._try(self.cron_jobs, of("cron_new", "cron_changed", "cron_removed"))
         for row in of("program_bytecode"):
             self._try(self.bytecode, row)
-        self._try(self.turn_off, of("program_changed"))  # after the settings rows: what came back is turned off too
+        # After the rows of settings, approvals and jobs: what came back from the record is turned off too.
+        off = {section: [row for row in of("program_changed") if row["_path"][0] == section]
+               for section in ("hooks", "cron")}
+        self._try(self.turn_off, [row for row in of("program_changed") if row["_path"][0] not in off])
+        self._try(self.hooks_off, off["hooks"])
+        self._try(self.jobs_off, off["cron"])
         for row in of("folder_"):
             self._try(self.folder, row)
         reverted = [row["id"] for row in rows if row["id"] in self.results]
@@ -3350,7 +3562,8 @@ def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = 
     An entry whose program folders differ (an MCP server whose helper module changed) is turned off in its
     settings, and no file it runs is moved: ``turned_off`` (only when there are any) names each such entry,
     ``{"id", "label", "name", "folder"}``, with the first of its folders that differs. A row of bytecode alone
-    is reverted by moving that bytecode to the held folder; its entry stays on.
+    is reverted by moving that bytecode to the held folder; its entry stays on. A shell hook is turned off by
+    taking its approval out of ``ALLOWLIST``, a cron job by pausing it (its item in ``turned_off`` has ``job``).
     Once *stop* is set nothing more is changed in the home: the rows not reached are skipped and in ``left``."""
     found = _Diff(home, state_dir)
     if not found.open:
@@ -3411,9 +3624,13 @@ def _state_now(where: _Home, item: dict, doc: Optional[dict], jobs: Optional[lis
     if kind.startswith("program_"):
         # The folders an entry runs from are not read again for a status that is polled: a kept entry stays
         # listed while the settings hold it.
+        path = tuple(item.get("path") or ())
+        if path[:1] == ("cron",):
+            return item.get("state") if any(_job_id(job, n) == path[-1] for n, job in enumerate(jobs or [])) else ""
         if doc is None:
             return None
-        return item.get("state") if isinstance(_dig(doc, tuple(item.get("path") or ())), dict) else ""
+        held = _dig(doc, path)  # the settings of a server, or the hooks of an event
+        return item.get("state") if isinstance(held, dict) or (isinstance(held, list) and held) else ""
     if kind.startswith("config_") and kind != "config_file":
         if doc is None:
             return None
