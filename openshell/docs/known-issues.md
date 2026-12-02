@@ -443,9 +443,13 @@ The review does not compare:
 - files a shell hook or a cron job's script loads from a folder that no setting of the hook or
   the job names.
 
-A folder with more than 5,000 entries, a server with more than 8 such folders, and more than
-256 MB in all are not read. The server's row then says "too many files to compare" at every
-switch-off. A server whose folder is reached through a link is a row at every switch-off too.
+A folder with more than 20,000 entries, a server with more than 8 such folders, and more than
+40,000 entries or 256 MB in all are not read. The server's row then says "too many files to
+compare" at every switch-off. A server whose folder is reached through a link is a row at every
+switch-off too.
+
+A `.venv` or a `node_modules` folder beside the server is part of the server's folder and is
+compared with it, up to 20,000 entries. A larger one is a row at every switch-off.
 
 For a server whose program sits at the top of the profile folder, the review compares the files
 at the top of the profile and nothing below. A file Hermes itself writes there in a session

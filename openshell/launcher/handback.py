@@ -236,8 +236,10 @@ PROGRAM_FOLDERS_MAX = 8         # folders of one entry that are compared
 PROGRAM_TEXTS_MAX = 64          # texts of one entry that are followed to a folder (command, arguments, path parts)
 PROGRAM_TEXT_MAX = 2048         # characters such a text has at most
 PROGRAM_PATHS_MAX = 32_768      # characters of a list of folders in ``env`` that is split into its parts
-PROGRAM_FOLDER_ENTRIES = 5_000  # files, folders and links in one program folder that are compared
-PROGRAM_RECORD_ENTRIES = 20_000  # the same for all program folders of one look, each path part looked at included
+# A project made with uv or npm keeps its packages beside the program (``.venv``, ``node_modules``): the limits of
+# one folder and of one look hold such a project.
+PROGRAM_FOLDER_ENTRIES = 20_000  # files, folders and links in one program folder that are compared
+PROGRAM_RECORD_ENTRIES = 40_000  # the same for all program folders of one look, each path part looked at included
 PROGRAM_BYTES = 256 * 1024 * 1024  # bytes of files that one look reads in program folders
 PROGRAM_NAMES_SHOWN = 2         # changed files a row names before it counts the rest
 TOO_MANY = "too many files to compare"

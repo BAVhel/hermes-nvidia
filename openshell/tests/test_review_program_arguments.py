@@ -204,32 +204,45 @@ def test_settings_made_to_be_slow_with_64_folder_flags_are_answered_within_secon
     assert list(found) == [ROW] and found[ROW]["detail"] == TOO_MANY
 
 
-def test_one_program_folder_of_20000_files_in_200_folders_is_compared_once_the_limits_allow_it(box, monkeypatch,
-                                                                                              capsys):
+def test_a_project_with_5200_files_of_packages_beside_the_server_is_no_row_until_one_of_them_changes(box):
+    home, state, folder = box
+    entry, helper = project(folder)
+    for n in range(52):                                          # the packages a project keeps beside its server
+        package = folder / ".venv" / f"pkg{n:02d}"
+        package.mkdir(parents=True)
+        for m in range(100):
+            (package / f"m{m:02d}.py").write_bytes(b"X = 1\n")
+    settings(home, "uv", ["--directory", folder, "run", "server.py"])
+    taken(home, state, writable=[folder])
+    assert rows(home, state) == {}                               # nothing changed since the record: no row
+    TH.put(folder / ".venv" / "pkg31" / "m07.py", "X = 2\n")
+    found = rows(home, state)
+    assert list(found) == [ROW] and found[ROW]["detail"] == CHANGED + ".venv/pkg31/m07.py"
+    done = H.revert(home, state, "all")
+    assert done["reverted"] == [ROW] and notes(home)["enabled"] is False
+
+
+def test_a_program_folder_at_the_limit_of_entries_is_compared_and_the_seconds_are_printed(box, capsys):
     home, state, _ = box
     folder = home / "mcp-servers" / "notes"
     entry, helper = project(folder)
-    for n in range(200):
-        sub = folder / "site-packages" / f"pkg{n:03d}"
-        sub.mkdir(parents=True)
+    for n in range(198):
+        package = folder / f"pkg{n:03d}"
+        package.mkdir()
         for m in range(100):
-            (sub / f"m{m:02d}.py").write_bytes(b"X = 1\n")
+            (package / f"m{m:02d}.py").write_bytes(b"X = 1\n")
+    assert 198 * 101 + 2 == H.PROGRAM_FOLDER_ENTRIES             # with the program and its helper: the limit
     TH.put(home / "config.yaml", "display:\n  skin: light\n")
     without = H.take_baseline(home, state)["seconds"]            # the same home while no setting names the folder
     H.close(state)
     settings(home, "python", [entry])
-    taken(home, state)
-    assert recorded(state).get("cut") is None and rows(home, state)[ROW]["detail"] == TOO_MANY  # over the limit
-    H.close(state)
-    monkeypatch.setattr(H, "PROGRAM_FOLDER_ENTRIES", 40_000)
-    monkeypatch.setattr(H, "PROGRAM_RECORD_ENTRIES", 40_000)
     record = H.take_baseline(home, state)["seconds"]
     found, same = within(120, lambda: rows(home, state))
     assert found == {}
-    TH.put(folder / "site-packages" / "pkg123" / "m45.py", "X = 2\n")
+    TH.put(folder / "pkg123" / "m45.py", "X = 2\n")
     found, review = within(120, lambda: rows(home, state))
-    assert list(found) == [ROW] and found[ROW]["detail"] == CHANGED + "site-packages/pkg123/m45.py"
+    assert list(found) == [ROW] and found[ROW]["detail"] == CHANGED + "pkg123/m45.py"
     with capsys.disabled():
-        print(f"\nPROGRAM-FOLDERS|20000 small files in 200 folders, limits raised to 40000: take_baseline "
-              f"{record:.2f} s ({without:.2f} s while no setting names the folder), diff {same:.2f} s with nothing "
-              f"changed, diff {review:.2f} s with one file changed", end="")
+        print(f"\nPROGRAM-FOLDERS|{H.PROGRAM_FOLDER_ENTRIES} entries in one program folder (19800 small files in "
+              f"198 folders): take_baseline {record:.2f} s ({without:.2f} s while no setting names the folder), diff "
+              f"{same:.2f} s with nothing changed, diff {review:.2f} s with one file changed", end="")

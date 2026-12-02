@@ -174,9 +174,9 @@ The launcher records the folder as it is.
 - A watched folder with more than 50,000 files is one row, "too many files to compare".
   Revert takes out every file in it that was not there at switch-on.
 - The same limits hold for the files a shell hook and a cron job run.
-- The files an MCP server runs are read up to 5,000 entries a folder, 8 folders a server and
-  256 MB in all, and no copy is kept. Past a limit the server's row says "too many files to
-  compare", and Revert turns the server off.
+- The files an MCP server runs are read up to 20,000 entries a folder, 8 folders a server, and
+  40,000 entries and 256 MB in all, and no copy is kept. Past a limit the server's row says
+  "too many files to compare", and Revert turns the server off.
 - Files in `mcp-installs` are compared by name, size and time. They are not read and no copy is
   kept, so Revert moves a changed install out whole and says which server to install again.
 - The copy taken at switch-on names the folders it covers. When it does not cover the program

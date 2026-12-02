@@ -635,28 +635,21 @@ def test_entries_the_sandbox_adds_are_settings_rows_and_their_folders_are_not_wa
     assert str(large) not in listed
 
 
-def test_a_folder_at_the_limit_of_entries_is_compared_and_one_entry_more_is_a_row(box, capsys):
+def test_a_folder_at_the_limit_of_entries_is_compared_and_one_entry_more_is_a_row(box, monkeypatch):
     home, state, _ = box
+    monkeypatch.setattr(H, "PROGRAM_FOLDER_ENTRIES", 300)        # the rule, shown at a small size
     folder = home / "mcp-servers" / "notes"
     entry, helper = server(folder, home)
     for n in range(H.PROGRAM_FOLDER_ENTRIES - 2):                 # with the program and its helper: the limit
         (folder / f"m{n:04d}.py").write_bytes(b"X = 1\n")
-    TH.put(home / "config.yaml", "display:\n  skin: light\n")
-    without = H.take_baseline(home, state)["seconds"]            # the same home while no setting names the folder
-    H.close(state)
-    TH.put(home / "config.yaml", config([entry]))
-    record = H.take_baseline(home, state)["seconds"]
+    taken(home, state)
     assert rows(home, state) == {}
     TH.put(folder / "m0007.py", "X = 2\n")
-    found, review = within(60, lambda: rows(home, state))
+    found = rows(home, state)
     assert list(found) == [ROW] and found[ROW]["detail"] == "files it runs changed: m0007.py"
     TH.put(folder / "one-more.py", "X = 1\n")
-    found, cut = within(5, lambda: rows(home, state))
+    found, seconds = within(5, lambda: rows(home, state))
     assert list(found) == [ROW] and found[ROW]["detail"] == TOO_MANY
-    with capsys.disabled():
-        print(f"\nPROGRAM-FOLDERS|{H.PROGRAM_FOLDER_ENTRIES} small files: take_baseline {record:.2f} s "
-              f"({without:.2f} s while no setting names the folder), diff {review:.2f} s, "
-              f"diff with one entry more {cut:.2f} s", end="")
     done, seconds = within(5, lambda: H.revert(home, state, "all"))
     assert done["reverted"] == [ROW] and notes(home)["enabled"] is False
 
