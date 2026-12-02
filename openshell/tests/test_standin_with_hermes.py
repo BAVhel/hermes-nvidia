@@ -433,8 +433,12 @@ DEAD = {"error": {"message": "stub: the credential placeholder did not resolve",
 # What OpenShell's proxy answers for a placeholder it cannot resolve (expired, revoked or unknown).
 UNAVAILABLE = {"error": "credential_unavailable", "message": "Credential placeholder could not be resolved"}
 DENIED = (403, {"error": "policy_denied", "message": "stub: this address is not allowed"})
+# A rejected Anthropic sign-in reads "your sign-in" in a Hermes that looks at the credential it sent, and
+# "your API key" in one that goes by the tab the provider is listed on.
+ANTHROPIC_REJECTED = ("Anthropic rejected your sign-in", "Anthropic rejected your API key")
 # name: (case, the model host's answer, what a refresh gets, providers without a grant in the stand-in,
-#        what the user reads, the fewest and the most refresh attempts made inside,
+#        what the user reads (one text, or the texts Hermes may word it with), the fewest and the most refresh
+#        attempts made inside,
 #        whether Hermes is signed in by itself again once the value behind the placeholder is fresh)
 DEAD_CASES = {
     # The model host answers 401 or 403 and the token endpoint can be reached and answers: one refresh attempt
@@ -451,17 +455,17 @@ DEAD_CASES = {
     "codex-401-refresh-unreachable": ("openai-codex", (401, DEAD), "unreachable", (), "rejected your sign-in", 1, 3, True),
     # A stand-in without the Nous refresh grant: nothing to try, nothing cleared.
     "nous-401-no-grant-inside": ("nous", (401, DEAD), None, ("nous",), "Nous Portal rejected your sign-in", 0, 0, True),
-    "anthropic-401": ("anthropic-variable", (401, DEAD), None, (), "Anthropic rejected your API key", 0, 0, True),
+    "anthropic-401": ("anthropic-variable", (401, DEAD), None, (), ANTHROPIC_REJECTED, 0, 0, True),
     # The other sign-ins with the fixed word and an issuer that answers: xAI is signed out as Nous and Codex are,
     # Hermes's own Anthropic sign-in tries once and stays.
     "xai-401": ("xai-oauth", (401, DEAD), None, (), "rejected your sign-in", 1, 1, False),
-    "anthropic-file-401": ("anthropic-file", (401, DEAD), None, (), "Anthropic rejected your API key", 1, 1, True),
+    "anthropic-file-401": ("anthropic-file", (401, DEAD), None, (), ANTHROPIC_REJECTED, 1, 1, True),
     # Without a grant in the stand-in, which is what the launcher builds for every sign-in it carries: nothing to
     # try with, no request to any token address, and the row stays signed in.
     "codex-401-no-grant-inside": ("openai-codex", (401, DEAD), None, ("openai-codex",), "rejected your sign-in", 0, 0, True),
     "xai-401-no-grant-inside": ("xai-oauth", (401, DEAD), None, ("xai-oauth",), "rejected your sign-in", 0, 0, True),
     "anthropic-file-401-no-grant-inside": ("anthropic-file", (401, DEAD), None, ("anthropic",),
-                                           "Anthropic rejected your API key", 0, 0, True),
+                                           ANTHROPIC_REJECTED, 0, 0, True),
     # OpenShell's own answer for a placeholder it cannot resolve: no refresh is tried, nothing is cleared.
     "nous-500": ("nous", (500, UNAVAILABLE), None, (), "returned a server error", 0, 0, True),
     "codex-500": ("openai-codex", (500, UNAVAILABLE), None, (), "returned a server error", 0, 0, True),
@@ -491,9 +495,10 @@ def test_what_the_user_reads_when_a_placeholder_stops_resolving(case, homes, stu
         "failed": result.get("failed"), "final_response": str(result.get("final_response"))[:900],
         "error": str(result.get("error"))[:600], "requests": requests, "token_endpoint_calls": calls,
         "after_the_value_is_fresh_again": after, "token_endpoint_calls_afterwards": again["token_endpoint_calls"][len(calls):]})
-    assert result.get("failed") and said in str(result.get("final_response")), result.get("final_response")
-    if "sign-in" in said:
-        assert "Sign in again" in str(result.get("final_response"))  # Hermes's own advice, wrong in a sandbox
+    response, texts = str(result.get("final_response")), [said] if isinstance(said, str) else said
+    assert result.get("failed") and any(text in response for text in texts), response
+    if "rejected your sign-in" in response:
+        assert "Sign in again" in response  # Hermes's own advice, wrong in a sandbox
     # What a refresh attempt presents is the fixed word of the stand-in, never a grant an issuer handed out.
     assert fewest <= len(calls) <= most and all((c["grant"], c["presented"]) == ("refresh", "fixed-word") for c in calls), calls
     assert kinds_in(stub.rows()) <= {"alias", "absent", "fixed-word"}
