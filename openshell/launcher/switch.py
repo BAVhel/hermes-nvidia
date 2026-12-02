@@ -580,7 +580,8 @@ def _start(layout, *, handback_answer: Optional[str] = None, handback_seen: Opti
         # First what the launcher itself removes from the home before every launch (layout.profile_grants): done
         # here too, so that its own cleanup is never listed as the sandbox's.
         remove_legacy_secret_copies(layout.home)
-        baseline = handback.take_baseline(layout.home, layout.state_dir, replace=True)
+        baseline = handback.take_baseline(layout.home, layout.state_dir, replace=True,
+                                          writable=handback.writable_folders(spec.get("folders")))
     except Exception as exc:
         pins.release(layout)
         raise SwitchError(f"Couldn't save a copy of this profile's settings: {exc}", 500) from None
@@ -1320,6 +1321,19 @@ def install_again(rels: list) -> str:
             "those servers again.")
 
 
+def entries_off(items: list) -> str:
+    """What a revert says about the entries it turned off because files they run changed in the sandbox
+    (``turned_off`` in the revert's answer). One entry is named with the folder to look at; several are named,
+    three at most."""
+    shown = [_cut(item.get("name")) for item in items]
+    if len(shown) == 1:
+        return (f"Turned off the MCP server {shown[0]}. Files it runs changed in the sandbox: look at them in "
+                f"{items[0].get('folder')}, then turn the server on in the MCP settings.")
+    listed = ", ".join(shown[:3]) + (f" and {len(shown) - 3} more" if len(shown) > 3 else "")
+    return (f"Turned off {len(shown)} MCP servers: {listed}. Files they run changed in the sandbox: look at them, "
+            "then turn the servers on in the MCP settings.")
+
+
 def not_reviewed(error: str) -> str:
     return f"Couldn't review the last sandbox session's changes ({error})."
 
@@ -1539,6 +1553,11 @@ def hand_back(layout, view: dict, answer: Optional[str], *, record_keep: bool = 
         # Files the profile had that the sandbox removed or replaced and that no copy brings back: they are named.
         result.update(missing=missing,
                       problem=" ".join(filter(None, [result.get("problem"), not_put_back(missing)])))
+    turned_off = list(outcome.get("turned_off") or [])
+    if turned_off:
+        # Entries whose program folders changed: turned off, with their files left for the user to look at.
+        result.update(turned_off=turned_off,
+                      problem=" ".join(filter(None, [result.get("problem"), entries_off(turned_off)])))
     if reverted and outcome.get("index_error"):
         # The rows are reverted and the index of the held folder is not whole: both are said, with the folder.
         said = record_incomplete(outcome["index_error"], outcome["held"])

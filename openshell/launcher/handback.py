@@ -21,6 +21,9 @@ when the sandbox was switched on, and compares the home with it before the profi
 * ``revert_from_copies``  a revert without the look at the whole home, for when that look cannot be made: every
   saved copy that differs from the home's file comes back, and new files leave the folders that run.
   ``revert_within`` bounds either revert in time and tells a step that is late to change nothing more.
+  A configured MCP server is also the folders it runs from (beside its program, its ``cwd``, the search paths in
+  its ``env``): the record holds the sha256 of every file there, in the profile and in the folders granted with
+  write access. A server whose folder differs is one row, and a revert turns that server off; no file is moved.
 * ``update_baseline_for_host_write``  after the launcher itself wrote a file or a config key for the user.
 * ``remember_kept`` / ``kept``  what the user kept at a hand-back, for as long as it is still in the home.
 * ``stamp``          a cheap token of the watched files, for a status that is polled: it changes when the list may.
@@ -211,6 +214,22 @@ INDEX = "held.json"             # the index of a held folder: the rows one rever
 # the sandbox's version of a reminder or of a link is kept nowhere else.
 NOT_INDEXED = "the sandbox's version could not be saved: free up disk space, then revert again"
 INDEX_NESTING = 64              # levels of lists and mappings in a job record that an index holds
+# An MCP server runs more than the file its setting names: the modules beside that file, in its ``cwd`` and in the
+# folders its ``env`` puts on a search path. The record holds what each such folder contains where the sandbox can
+# write it (``_program_record``), and an entry whose folder differs at the review is one row (``_Diff._programs``).
+PROGRAM_SECTIONS = {"mcp_servers": "MCP server"}  # the settings whose entries are compared this way: their label
+PROGRAM_PATH_VARS = ("PATH", "PYTHONPATH", "NODE_PATH")  # the names in an entry's ``env`` that list folders
+PROGRAM_ENTRIES_MAX = 200       # entries of those settings whose folders one record holds
+PROGRAM_FOLDERS_MAX = 8         # folders of one entry that are compared
+PROGRAM_TEXTS_MAX = 64          # texts of one entry that are followed to a folder (command, arguments, path parts)
+PROGRAM_TEXT_MAX = 2048         # characters such a text has at most
+PROGRAM_PATHS_MAX = 32_768      # characters of a list of folders in ``env`` that is split into its parts
+PROGRAM_FOLDER_ENTRIES = 5_000  # files, folders and links in one program folder that are compared
+PROGRAM_RECORD_ENTRIES = 20_000  # the same for all program folders of one look, each path part looked at included
+PROGRAM_BYTES = 256 * 1024 * 1024  # bytes of files that one look reads in program folders
+PROGRAM_NAMES_SHOWN = 2         # changed files a row names before it counts the rest
+TOO_MANY = "too many files to compare"
+BYTECODE = "__pycache__"        # the folder Python writes compiled modules into, beside their sources
 
 
 def host_written_trees() -> tuple:
@@ -1366,6 +1385,276 @@ def _file_state(scan: _Scan, rel: str, parsed: Any) -> str:
     return "ok" if parsed is not None else "invalid"
 
 
+# -- the folders a configured program runs from ------------------------------------------------------
+
+def writable_folders(folders) -> list[str]:
+    """The paths of the folders of a launch (``[{"path", "access"}]``, as the launcher's settings hold them) that
+    the sandbox is granted with write access. A folder without ``access`` is granted that way."""
+    return [os.fspath(folder["path"]) for folder in folders or []
+            if isinstance(folder, dict) and folder.get("path") and str(folder.get("access", "rw")).lower() == "rw"]
+
+
+def _some_entries(folder: str, limit: int) -> tuple[list, bool]:
+    """``(name, lstat)`` of the entries of a folder, sorted by name, and whether the folder holds more than
+    *limit*: the listing ends there, and what it gave until then is no whole answer."""
+    out, seen = [], 0
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                seen += 1
+                if seen > limit:
+                    return out, True
+                try:
+                    out.append((entry.name, entry.stat(follow_symlinks=False)))
+                except OSError:  # gone since it was listed
+                    continue
+    except OSError:  # gone, not a folder, or not readable: it reads as a folder that holds nothing
+        return [], False
+    return sorted(out, key=lambda item: item[0]), False
+
+
+def _content(path: str, st: os.stat_result) -> str:
+    """What names the content of a file in a program folder: its sha256, and for a file over ``HASH_MAX_FILE`` its
+    size and time. The file is opened without following a link, and one byte more than the listing gave as its
+    size is read at most. A file that cannot be read, that is no file once it is open, or that holds more than
+    the listing said has a state of its own, which no content has."""
+    if st.st_size > HASH_MAX_FILE:
+        return f"size {st.st_size} time {st.st_mtime_ns}"
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return "unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "other"
+        digest, left = hashlib.sha256(), st.st_size + 1
+        while left > 0:
+            chunk = os.read(fd, min(left, 1 << 20))
+            if not chunk:
+                break
+            left -= len(chunk)
+            digest.update(chunk)
+        return "longer than listed" if left <= 0 else digest.hexdigest()
+    except OSError:
+        return "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _contents(items: list) -> list:
+    """``_content`` of each ``(path, lstat)``, several at a time where that is the faster way (``_READERS``)."""
+    def read(chunk):
+        return [_content(path, st) for path, st in chunk]
+
+    chunks = [items[n:n + 32] for n in range(0, len(items), 32)]
+    if _READERS < 2 or len(chunks) < 2:
+        return [state for chunk in chunks for state in read(chunk)]
+    with ThreadPoolExecutor(max_workers=_READERS) as pool:
+        return [state for chunk in pool.map(read, chunks) for state in chunk]
+
+
+class _Programs:
+    """One look at the folders the entries of ``PROGRAM_SECTIONS`` run from, for a record or for a review. It
+    holds what is left of its limits (``PROGRAM_RECORD_ENTRIES``, ``PROGRAM_BYTES``) and what it found in each
+    folder, so a folder that two entries share is read once. Nothing is followed: a path is looked at part by
+    part with ``lstat``, and a link on the way, a share or a device makes it one that cannot be told."""
+
+    def __init__(self, home: _Home, writable: Iterable, covered):
+        """*writable*: the folders outside the profile that the sandbox is granted with write access. *covered*:
+        whether a path in the profile (as ``_Home.fold`` gives it) has a row of its own in the review."""
+        self.home, self.covered = home, covered
+        self.roots = [home.path]  # where the sandbox can write: the profile first
+        for root in writable:
+            if not isinstance(root, (str, os.PathLike)):
+                continue
+            root = os.path.normpath(_clean(root))
+            if not any(os.path.normcase(root) == os.path.normcase(known) for known in self.roots):
+                self.roots.append(root)
+        self.entries, self.bytes = PROGRAM_RECORD_ENTRIES, PROGRAM_BYTES
+        self._states: dict[str, dict] = {}
+        self._plain: dict[str, bool] = {}
+
+    def root_of(self, path: str) -> Optional[str]:
+        """The folder the sandbox can write that holds *path*, told by the text of the two alone."""
+        return next((root for root in self.roots if _inside(root, path)), None)
+
+    def rel(self, path: str) -> Optional[str]:
+        """*path* as the profile names it ("/" between its parts, "" for the profile itself); None outside it."""
+        if not _inside(self.home.path, path):
+            return None
+        rel = os.path.relpath(path, self.home.path).replace("\\", "/")
+        return "" if rel == os.curdir else rel
+
+    def kind(self, path: str) -> str:
+        """What is at *path*: ``file``, ``dir`` or ``absent``, and ``unknown`` where it cannot be told. The path
+        is looked at part by part from the folder the sandbox can write that holds it, and a part that is no
+        real folder ends the look: nothing behind a link is looked at. A granted folder that a link leads to
+        (``_plain_folder``) is not looked at either. ``cut``: the limit of this look is reached
+        (``PROGRAM_RECORD_ENTRIES``)."""
+        root = self.root_of(path)
+        if root is None:
+            return "unknown"
+        if root != self.home.path:
+            if root not in self._plain:
+                self._plain[root] = _plain_folder(root)
+            if not self._plain[root]:
+                return "unknown"
+        here, kind, rest = root, "dir", os.path.relpath(path, root)
+        for part in ([] if rest == os.curdir else rest.split(os.sep)):
+            if kind != "dir":
+                return "absent" if kind == "absent" else "unknown"
+            if self.entries <= 0:
+                return "cut"
+            self.entries -= 1
+            here = os.path.join(here, part)
+            kind = _kind_at(here)
+        return kind if kind in ("file", "dir", "absent") else "unknown"
+
+    def _named(self, text: Any, base: str) -> Optional[str]:
+        """The path a text of an entry names, taken from the text alone, or None when the text is not followed:
+        no text, longer than ``PROGRAM_TEXT_MAX``, of more than one line, an address, or outside every folder
+        the sandbox can write. A relative path is taken from *base*."""
+        if (not isinstance(text, str) or not text or len(text) > PROGRAM_TEXT_MAX or "\n" in text or "\0" in text
+                or "://" in text):
+            return None
+        token = text.strip("'\"")
+        for name in ("${HERMES_HOME}", "$HERMES_HOME", "%HERMES_HOME%"):
+            token = token.replace(name, self.home.path)
+        if not token:
+            return None
+        path = os.path.normpath(os.path.join(base, os.path.expanduser(token)))
+        return path if self.root_of(path) is not None else None
+
+    def folders_of(self, entry: Any) -> tuple[list, bool]:
+        """``(folders, cut)`` for the settings of one MCP server: the folders it runs from that the sandbox can
+        write, in the order the settings name them. These are its ``cwd``, the folder of each file its
+        ``command`` and its ``args`` name, and the folders its ``env`` lists under ``PROGRAM_PATH_VARS``. A
+        folder in one of the folders the review compares file by file (``TIER1_TREES``) is left to those rows.
+        *cut*: the entry names more texts than ``PROGRAM_TEXTS_MAX`` or more folders than
+        ``PROGRAM_FOLDERS_MAX``, so what it runs from cannot be told whole."""
+        if not isinstance(entry, dict):
+            return [], False
+        cwd = self._named(entry.get("cwd"), self.home.path)
+        base = cwd or self.home.path
+        args = entry.get("args") if isinstance(entry.get("args"), list) else []
+        named = [("file", text) for text in (entry.get("command"), *args)]
+        env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+        for name, value in env.items():
+            if str(name).upper() in PROGRAM_PATH_VARS and isinstance(value, str) and len(value) <= PROGRAM_PATHS_MAX:
+                named += [("dir", part) for part in value.split(os.pathsep)]
+        cut = len(named) > PROGRAM_TEXTS_MAX
+        paths = [cwd] if cwd else []
+        for role, text in named[:PROGRAM_TEXTS_MAX]:
+            path = self._named(text, base)
+            if path is None:
+                continue
+            if role == "file":
+                kind = self.kind(path)
+                if kind == "cut":
+                    cut = True
+                    continue
+                # A program that is there, one that is named by a path and appears later, and one behind a link:
+                # its folder. A bare word that names nothing is no path, and a folder is no program.
+                if kind == "dir" or (kind == "absent" and not ("/" in text or "\\" in text)):
+                    continue
+                path = os.path.dirname(path)
+                if self.root_of(path) is None:
+                    continue
+            paths.append(path)
+        found: dict[str, str] = {}
+        for path in paths:
+            rel = self.rel(path)
+            if rel is not None and _tree_of(rel) in TIER1_TREES:
+                continue
+            if os.path.normcase(path) in found:
+                continue
+            if len(found) >= PROGRAM_FOLDERS_MAX:
+                cut = True
+                break
+            found[os.path.normcase(path)] = path
+        return list(found.values()), cut
+
+    def state(self, path: str) -> dict:
+        """What the program folder *path* holds, read once for this look. ``{"files": {name: state}}``: every
+        file below it by its name from the folder ("/" between the parts) with its content (``_content``), every
+        link with where it points, and anything else as ``other``; a link is never followed, and a file that has
+        a row of its own in the review is left out. The profile folder itself is read at its top level only.
+        ``{"absent": True}``: nothing is there. ``{"unknown": True}``: it cannot be told (``kind``), or reading
+        it failed. ``{"cut": True}``: it holds more entries than ``PROGRAM_FOLDER_ENTRIES``, or this look has
+        reached ``PROGRAM_RECORD_ENTRIES`` or ``PROGRAM_BYTES``; no file of such a folder is read."""
+        key = os.path.normcase(path)
+        if key not in self._states:
+            try:
+                self._states[key] = self._read(path)
+            except Exception:  # whatever the folder holds, it costs no more than its own rows
+                self._states[key] = {"unknown": True}
+        return self._states[key]
+
+    def _read(self, path: str) -> dict:
+        kind = self.kind(path)
+        if kind != "dir":
+            return {"absent": True} if kind == "absent" else {"cut": True} if kind == "cut" else {"unknown": True}
+        prefix = self.rel(path)  # None outside the profile
+        left = min(PROGRAM_FOLDER_ENTRIES, self.entries)
+        states, files, stack = {}, [], [(path, "")]
+        while stack:
+            folder, below = stack.pop()
+            listed, more = _some_entries(folder, left)
+            left -= len(listed)
+            self.entries -= len(listed)
+            if more:
+                return {"cut": True}
+            for name, st in listed:
+                child = f"{below}/{name}" if below else name
+                if prefix is not None and self.covered(self.home.fold(f"{prefix}/{child}" if prefix else child)):
+                    continue
+                kind = _kind(st)
+                if kind == "dir":
+                    if prefix != "":
+                        stack.append((os.path.join(folder, name), child))
+                elif kind == "file":
+                    files.append((child, os.path.join(folder, name), st))
+                elif kind == "link":
+                    try:
+                        states[child] = f"link {os.readlink(os.path.join(folder, name))}"
+                    except OSError:
+                        states[child] = "link"
+                else:
+                    states[child] = "other"
+        read = sum(st.st_size for _, _, st in files if st.st_size <= HASH_MAX_FILE)
+        if read > self.bytes:
+            return {"cut": True}
+        self.bytes -= read
+        for (child, _, _), state in zip(files, _contents([(full, st) for _, full, st in files])):
+            states[child] = state
+        return {"files": states}
+
+
+def _program_record(home: _Home, doc: Optional[dict], writable: Iterable, covered) -> dict:
+    """What a record holds of the folders the configured programs run from. ``roots``: where the sandbox can
+    write (the profile, then the folders granted with write access). ``entries``: for each entry of
+    ``PROGRAM_SECTIONS`` that runs from such a folder (``PROGRAM_ENTRIES_MAX`` at most) its section, its name
+    and its folders, with ``cut`` when it names more than is followed. ``folders``: what each of those folders
+    held (``_Programs.state``). Nothing is copied."""
+    look = _Programs(home, writable, covered)
+    entries: dict = {}
+    for section in PROGRAM_SECTIONS:
+        named = (doc or {}).get(section)
+        for name, entry in (named.items() if isinstance(named, dict) else ()):
+            if len(entries) >= PROGRAM_ENTRIES_MAX:
+                break
+            try:
+                folders, cut = look.folders_of(entry)
+            except Exception:  # its settings cannot be walked: what it runs from cannot be told
+                folders, cut = [], True
+            if folders or cut:
+                entries[f"{section}.{name}"] = {"section": section, "name": str(name), "folders": folders,
+                                                **({"cut": True} if cut else {})}
+    folders = {path: look.state(path) for entry in entries.values() for path in entry["folders"]}
+    return {"roots": look.roots, "entries": entries, "folders": folders}
+
+
 # -- baseline ---------------------------------------------------------------------------------------
 
 def is_open(state_dir) -> bool:
@@ -1373,10 +1662,14 @@ def is_open(state_dir) -> bool:
     return (_store(state_dir) / "baseline.json").is_file()
 
 
-def take_baseline(home, state_dir, *, replace: bool = False, case_insensitive: Optional[bool] = None) -> dict:
+def take_baseline(home, state_dir, *, replace: bool = False, case_insensitive: Optional[bool] = None,
+                  writable: Iterable = ()) -> dict:
     """Record *home* as it is now. Call at switch-on, before the launcher starts, never at a restart: an open
     baseline is kept as it is (``taken`` False) unless *replace*, so a home the sandbox has already had is
-    never taken for the user's. ``baseline.json`` is written last: a take that fails leaves no baseline."""
+    never taken for the user's. ``baseline.json`` is written last: a take that fails leaves no baseline.
+    *writable*: the folders outside the profile that the launch grants the sandbox with write access
+    (``writable_folders``). The folders a configured MCP server runs from are recorded in the profile and in
+    those folders (``_program_record``)."""
     started = time.monotonic()
     store = _store(state_dir)
     if is_open(state_dir) and not replace:
@@ -1397,10 +1690,17 @@ def take_baseline(home, state_dir, *, replace: bool = False, case_insensitive: O
     jobs: dict = {}
     for index, job in enumerate(scan.jobs or []):
         jobs.setdefault(_job_id(job, index), _payload(job))
+    rowed = {where.fold(rel) for rel, entry in scan.manifest.items() if entry.get("tier") == 1}
+    try:
+        programs = _program_record(where, scan.config, writable, rowed.__contains__)
+    except Exception as exc:  # never in the way of a switch-on: the record then holds no program folder
+        log.warning("hand-back: the folders the configured programs run from could not be recorded (%s)",
+                    _cause(exc))
+        programs = {"roots": [where.path], "entries": {}, "folders": {}}
     base = {"version": VERSION, "taken_at": _stamp(), "home": where.path, "case_insensitive": where.ci,
             "config": {"state": _file_state(scan, CONFIG, scan.config), "doc": scan.config},
             "cron": {"state": _file_state(scan, JOBS, scan.jobs), "jobs": jobs},
-            "manifest": scan.manifest, "incomplete": scan.incomplete, "trees": scan.trees,
+            "manifest": scan.manifest, "incomplete": scan.incomplete, "trees": scan.trees, "programs": programs,
             "limits": {"entries": MAX_ENTRIES, "copy_file": COPY_MAX_FILE, "copy_total": COPY_MAX_TOTAL,
                        "hash_file": HASH_MAX_FILE, "link_depth": LINK_WALK_DEPTH}}
     _write_json(store / "baseline.json", base)
@@ -1486,6 +1786,7 @@ class _Diff:
         if not listed:
             self.now, self.incomplete = {}, sorted(set(self.base.get("incomplete") or []))
             self._from_copies()
+            self._programs()
             self.rows.sort(key=lambda row: row["id"])
             return
         self.scan = _Scan(self.home, known=before, quick=quick, referenced=self._named(),
@@ -1495,6 +1796,7 @@ class _Diff:
         self._part(self._config, CONFIG)
         self._part(self._cron, JOBS)
         self._files()
+        self._programs()
         unrecorded = [root for root in self.unrecorded if self.home.fold(root) not in self.scan.host_written]
         self.incomplete = sorted(set(self.incomplete) | set(unrecorded))
         answers = _read_json(self.store / "answers.json") or {}
@@ -1807,6 +2109,91 @@ class _Diff:
                               state=_install_state(now) if now is not _ABSENT else ["absent"], rel=rel,
                               can_restore=what != "removed"))
 
+    def _programs(self) -> None:
+        """One row for each entry of the record whose program folders differ from what the record holds of them
+        (``_program_record``). Only the entries and the folders of the record are looked at, within the limits
+        of one look (``_Programs``): an entry the sandbox added is a settings row and costs no walk here, and an
+        entry whose setting the sandbox changed or removed still has its folders compared. A record holds
+        ``programs`` or does not: one without it gives no such row."""
+        record = self.base.get("programs")
+        entries = record.get("entries") if isinstance(record, dict) else None
+        if not isinstance(entries, dict) or not isinstance(record.get("folders"), dict):
+            return
+        # A file with a row of its own is no part of an entry's row: what the record holds an entry of, what
+        # this look found among the files that settings name, and what the rows so far name.
+        rowed = {key for known in (self.before, self.now) for key, (_, entry) in known.items()
+                 if entry.get("tier") == 1}
+        rowed |= {self.home.fold(row["_rel"]) for row in self.rows if isinstance(row.get("_rel"), str)}
+        roots = record.get("roots") if isinstance(record.get("roots"), list) else []
+        look = _Programs(self.home, roots[1:], rowed.__contains__)
+        for key, entry in entries.items():
+            try:
+                row = self._program(str(key), entry, record["folders"], look)
+            except Exception:  # what the record or a folder holds cannot be compared: a row all the same
+                section, _, name = str(key).partition(".")
+                row = _row(f"prog:{key}", "program_changed", PROGRAM_SECTIONS.get(section, "Program"),
+                           _short(name, 60), UNCOMPARED, state=[str(key)], can_restore=False, program=str(key),
+                           path=(section, name), folder=None, held=[])
+            if row is not None:
+                self.rows.append(row)
+
+    def _program(self, key: str, entry: dict, recorded: dict, look: _Programs) -> Optional[dict]:
+        """The row of one entry of the record, or None when its folders hold what the record holds of them. A
+        folder that either look cut short (``cut``), and an entry that names more than is followed, count as
+        changed and say ``TOO_MANY``; so does a folder that cannot be told (a link on the way). Bytecode
+        (``BYTECODE``) that is gone is no difference: it runs nothing. When nothing differs but bytecode in the
+        profile, the row is one of bytecode alone: a revert moves those files out and leaves the entry on. An
+        entry that a revert turned off (``off``) is answered and is no row again."""
+        if entry.get("off"):
+            return None
+        section, name = str(entry["section"]), str(entry["name"])
+        names, held, state, where = [], [], [], None
+        too_many, unknown, plain = bool(entry.get("cut")), False, False
+        for path in entry["folders"][:PROGRAM_FOLDERS_MAX]:
+            was = recorded.get(path) if isinstance(recorded.get(path), dict) else {"unknown": True}
+            now = look.state(path)
+            state.append([path, now])
+            differs = False
+            if was.get("cut") or now.get("cut"):
+                too_many = differs = True
+            elif was.get("unknown") or now.get("unknown"):
+                unknown = differs = True
+            else:
+                old, new = was.get("files") or {}, now.get("files") or {}
+                prefix = look.rel(path)
+                for item in sorted(set(old) | set(new)):
+                    if old.get(item) == new.get(item):
+                        continue
+                    rel = None if prefix is None else f"{prefix}/{item}" if prefix else item
+                    if rel is not None and look.covered(self.home.fold(rel)):
+                        continue
+                    bytecode = BYTECODE in item.split("/")[:-1]
+                    if bytecode and item not in new:
+                        continue
+                    differs = True
+                    names.append(item)
+                    if bytecode and rel is not None:
+                        held.append(rel)
+                    else:
+                        plain = True
+            if differs and where is None:
+                where = path
+        if not (names or too_many or unknown):
+            return None
+        kind, detail = "program_changed", "the folder it runs from could not be compared"
+        if too_many:
+            detail = TOO_MANY
+        elif names and not (plain or unknown):
+            kind, detail = "program_bytecode", "bytecode written in the sandbox"
+        elif names:
+            more = len(names) - PROGRAM_NAMES_SHOWN
+            detail = ("files it runs changed: " + ", ".join(_short(item, 60) for item in names[:PROGRAM_NAMES_SHOWN])
+                      + (f" and {more} more" if more > 0 else ""))
+        # A revert puts no file of a changed program folder back: it turns the entry off. Bytecode it moves out.
+        return _row(f"prog:{key}", kind, PROGRAM_SECTIONS.get(section, "Program"), _short(name, 60), detail,
+                    state=state, can_restore=kind == "program_bytecode", program=key, path=(section, name),
+                    folder=where, held=held if kind == "program_bytecode" else [])
+
     def tier2(self) -> dict:
         known, skills = set(self.before) | set(self.now), set()
         for item in self.items:
@@ -1914,6 +2301,7 @@ class _Revert:
         self.reinstall: list[str] = []   # installs the profile had at switch-on that were moved out
         self.relink: dict[str, str] = {}  # links the profile had at switch-on that could not be made again
         self.missing: set[str] = set()   # files the profile had that are not back: no copy of them was kept
+        self.turned_off: list[dict] = []  # entries that were turned off: the files they run changed
 
     def _held(self) -> Path:
         if self.dir is None:
@@ -2732,6 +3120,93 @@ class _Revert:
             data = json.dumps(whole, indent=2).encode("ascii")
         return data, done, passed
 
+    def bytecode(self, row: dict) -> None:
+        """A row of bytecode alone: each such file leaves the profile for the held folder, as any file a revert
+        takes out does (``_hold``), and the folder it came in goes with it when that leaves it empty. The entry
+        stays as it is: Python writes the bytecode again from the sources, which did not change."""
+        held = None
+        for rel in row["_held"]:
+            if not self.home.plain_parents(rel):
+                return self._skip(row, "a link is in the way")
+            held = self._hold(rel) or held
+            self._prune(rel)
+        self._done(row, "held", True, held=os.path.dirname(held) if held else None)
+
+    def turn_off(self, rows: list[dict]) -> None:
+        """The entries of *rows*, each turned off with the switch Hermes has for it: ``enabled: false`` in the
+        settings of an MCP server. No file the entry runs is moved or changed. config.yaml is edited as
+        ``config_keys`` edits it (the same look, the same tries, one rename), and after it: an entry whose
+        setting came back from the record is turned off as well. An entry that is not in the settings runs
+        nothing and needs no edit. A row is reverted once that edit is the file; then the record takes the
+        entries as off (``_record_off``), and ``turned_off`` in the answer names those the settings hold."""
+        if not rows:
+            return
+        paths = {row["id"]: (*row["_path"], "enabled") for row in rows}
+        wanted: dict = {}
+        for section, name, key in paths.values():
+            wanted.setdefault(section, {}).setdefault(name, {})[key] = False
+        off = json.dumps(wanted).encode("utf-8")  # read as YAML: those entries as they are to be
+        path = self.home.actual(CONFIG)
+        was = self.found.before.get(self.home.fold(CONFIG), (CONFIG, _ABSENT))[1]
+        doc: Optional[dict] = None
+        for _ in range(_SAVE_TRIES):
+            seen, doc = self._look(CONFIG), None
+            if seen[0] == "absent":
+                break  # no settings: nothing of them runs
+            if seen[0] != "file":
+                return self._skip(rows, "a link is in the way")
+            doc = _parse_config(seen[1]) if seen[1] is not None else None
+            if doc is None:
+                return self._skip(rows, "config.yaml cannot be edited")
+            on = [at for at in paths.values() if isinstance(_dig(doc, at[:-1]), dict) and _dig(doc, at) is not False]
+            if not on:
+                break
+            try:
+                text = _edit_config(seen[1], off, on)
+                doc = _parse_config(text)
+            except Exception:  # the editor could not load or write it: nothing was changed
+                return self._skip(rows, "config.yaml cannot be edited")
+            if doc is None or any(_dig(doc, at) is not False for at in on):
+                return self._skip(rows, "config.yaml cannot be edited")
+            # The held folder keeps the settings file as the sandbox left it: the first file this revert replaced.
+            first = self.dir is None or not os.path.lexists(self.dir / "files" / CONFIG)
+            if self._swap(CONFIG, seen, text, self._mode_for(was, path), hold=first):
+                break
+        else:
+            return self._skip(rows, SAVED_MEANWHILE.format(CONFIG))
+        self._record_off(rows, off, list(paths.values()))
+        for row in rows:
+            if doc is not None and _dig(doc, paths[row["id"]]) is False:
+                self._done(row, "turned_off", False)
+                self.turned_off.append({"id": row["id"], "label": row["label"], "name": row["name"],
+                                        "folder": row.get("_folder")})
+            else:
+                self._done(row, "not_configured", False)
+
+    def _record_off(self, rows: list[dict], off: bytes, paths: list) -> None:
+        """Note in the record that the entries of *rows* are off. The settings it holds for them, and its copy
+        of config.yaml, get ``enabled: false``: a setting that a later revert puts back from the record comes
+        back off. Each entry is marked, so its folders give no second row. When the record cannot be written
+        the entries are off all the same, and a later look lists their rows again."""
+        try:
+            base = self.found.base
+            doc = base["config"].get("doc")
+            held = [at for at in paths if isinstance(_dig(doc, at[:-1]), dict)]
+            rel, entry = self.found.before.get(self.home.fold(CONFIG), (CONFIG, _ABSENT))
+            copy = _read_bytes(self.store / "base" / rel) if entry.get("copy") else b""
+            if held and copy and hashlib.sha256(copy).hexdigest() == entry.get("sha256"):
+                copy = _edit_config(copy, off, held)
+                _write(self.store / "base" / rel, copy)
+                entry.update(size=len(copy), sha256=hashlib.sha256(copy).hexdigest())
+            for at in held:
+                _dig(doc, at[:-1])["enabled"] = False
+            for row in rows:
+                base["programs"]["entries"][row["_program"]]["off"] = True
+            _write_json(self.store / "baseline.json", base)
+        except Exception as exc:
+            log.warning("hand-back: the record could not take the entries that were turned off (%s): their rows "
+                        "are listed again", _cause(exc))
+
     def _try(self, call, rows) -> None:
         """Run one step; one that fails (a file held open or read-only, a value that cannot be written back) or
         that the caller stopped waiting for skips its rows and leaves the other steps to go on."""
@@ -2760,6 +3235,9 @@ class _Revert:
             self._try(self.shared_file if row["kind"] in ("config_file", "cron_file") else self.file, row)
         self._try(self.config_keys, of("config_added", "config_changed", "config_removed"))
         self._try(self.cron_jobs, of("cron_new", "cron_changed", "cron_removed"))
+        for row in of("program_bytecode"):
+            self._try(self.bytecode, row)
+        self._try(self.turn_off, of("program_changed"))  # after the settings rows: what came back is turned off too
         for row in of("folder_"):
             self._try(self.folder, row)
         reverted = [row["id"] for row in rows if row["id"] in self.results]
@@ -2770,6 +3248,7 @@ class _Revert:
                 **({"relink": [{"path": path, "target": target} for path, target in self.relink.items()]}
                    if self.relink else {}),
                 **({"missing": sorted(self.missing)} if self.missing else {}),
+                **({"turned_off": self.turned_off} if self.turned_off else {}),
                 **({"index_error": self.index_error} if self.index_error else {}),
                 "held": str(self.dir) if self.dir is not None else None, "results": [self.results[i] for i in reverted]}
 
@@ -2803,6 +3282,10 @@ def revert(home, state_dir, row_ids="all", *, stop: Optional[threading.Event] = 
     A file or a folder whose permissions alone differ gets the recorded ones in place: nothing of it goes to the
     held folder. Whatever a revert writes or makes again gets the permissions the record holds for it, and a
     file that is moved out and has a second name keeps its own (``_tighten``).
+    An entry whose program folders differ (an MCP server whose helper module changed) is turned off in its
+    settings, and no file it runs is moved: ``turned_off`` (only when there are any) names each such entry,
+    ``{"id", "label", "name", "folder"}``, with the first of its folders that differs. A row of bytecode alone
+    is reverted by moving that bytecode to the held folder; its entry stays on.
     Once *stop* is set nothing more is changed in the home: the rows not reached are skipped and in ``left``."""
     found = _Diff(home, state_dir)
     if not found.open:
@@ -2818,7 +3301,8 @@ def revert_from_copies(home, state_dir, *, stop: Optional[threading.Event] = Non
     every file in the folders that run that the record does not have is moved out, and so is every install that
     is new or differs. The answer has the shape of ``revert``'s, one row per file or install. What only the full
     look finds stays as it is: a link that leads out of the home, a changed file no copy was kept of, the text
-    the agent reads; the baseline is left open for a later review."""
+    the agent reads; the baseline is left open for a later review. The folders the recorded MCP servers run from
+    are compared as the list compares them, and an entry whose folder differs is turned off (``revert``)."""
     found = _Diff(home, state_dir, listed=False)
     if not found.open:
         return {"open": False, "reverted": [], "skipped": [], "left": [], "held": None, "results": []}
@@ -2859,6 +3343,12 @@ def _state_now(where: _Home, item: dict, doc: Optional[dict], jobs: Optional[lis
     kept setting whose state is in the form that names a model entry by a few fields (``_route_state``) answers
     with that item's own state while the entry has that state in that form."""
     kind = str(item.get("kind") or "")
+    if kind.startswith("program_"):
+        # The folders an entry runs from are not read again for a status that is polled: a kept entry stays
+        # listed while the settings hold it.
+        if doc is None:
+            return None
+        return item.get("state") if isinstance(_dig(doc, tuple(item.get("path") or ())), dict) else ""
     if kind.startswith("config_") and kind != "config_file":
         if doc is None:
             return None

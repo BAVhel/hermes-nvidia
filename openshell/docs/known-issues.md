@@ -416,6 +416,33 @@ The launcher keeps a copy of each script, hook file and named program for Revert
 file and 128 MB in all. A larger file that the sandbox changed is listed as "No copy kept".
 See [Review changes at switch-off](switching-off.md#limits).
 
+### The files an MCP server runs
+
+The review compares the folders an MCP server runs from: the folder of its program, its `cwd`, and
+the folders its `env` lists in `PATH`, `PYTHONPATH` and `NODE_PATH`. Revert turns a server off
+whose files changed. It keeps no copy of those files and puts none back.
+
+The review does not compare:
+
+- files a server loads from outside those folders: a `node_modules` folder further up, data
+  files, a folder that only an argument such as `--directory` names;
+- a folder you add while the sandbox is on, until the next switch-on;
+- the files a shell hook or a cron job's script loads from outside `hooks` and `scripts`.
+
+A folder with more than 5,000 entries, a server with more than 8 such folders, and more than
+256 MB in all are not read. The server's row then says "too many files to compare" at every
+switch-off. A server whose folder is reached through a link is a row at every switch-off too.
+
+For a server whose program sits at the top of the profile folder, the review compares the files
+at the top of the profile and nothing below. A file Hermes itself writes there in a session
+then counts as a change.
+
+`hermes mcp test <name>` starts the server it names even while that server is turned off.
+Look at the files before you test it.
+
+A session that ended without a review is reviewed at the next switch-on.
+Until then Hermes on this computer runs what the profile holds.
+
 ### Windows: a link that Revert cannot make again
 
 Revert makes a link again that the profile had at switch-on and the sandbox changed or removed.

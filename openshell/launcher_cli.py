@@ -238,7 +238,7 @@ def _cmd_serve(args) -> int:
         # pinned from the home, then the home is recorded, and compared again when this serve stops (_serve).
         # This path never marks the profile, so Hermes on this computer reads the home the whole time: the list
         # shows what the sandbox changed, it does not keep those changes from running meanwhile.
-        code = _own_switch_on(layout, getattr(args, "handback_answer", None), driver)
+        code = _own_switch_on(layout, getattr(args, "handback_answer", None), driver, spec.get("folders"))
         if code:
             return code
     try:
@@ -359,9 +359,9 @@ async def _end_when_cut_off(layout, sup, request_stop) -> None:
     request_stop()
 
 
-def _own_switch_on(layout, answer, driver=None) -> int:
+def _own_switch_on(layout, answer, driver=None, folders=None) -> int:
     """A foreground serve's own switch-on: stop a sandbox the last launcher left running, review the last
-    session, pin, record the home. 0 to go on."""
+    session, pin, record the home. 0 to go on. *folders*: the folders this serve grants (``{"path", "access"}``)."""
     from .launcher import handback, pins
     from .launcher.layout import remove_legacy_secret_copies
     from .launcher.switch import HandbackNeeded, SwitchError, drop_leftover, previous_session, refuse_unready
@@ -382,7 +382,8 @@ def _own_switch_on(layout, answer, driver=None) -> int:
         return _fail(f"Couldn't keep a copy of this profile's keys: {exc}")
     try:
         remove_legacy_secret_copies(layout.home)  # the launcher's own cleanup is never listed as the sandbox's
-        handback.take_baseline(layout.home, layout.state_dir, replace=True)
+        handback.take_baseline(layout.home, layout.state_dir, replace=True,
+                               writable=handback.writable_folders(folders))
     except Exception as exc:
         pins.release(layout)
         return _fail(f"Couldn't save a copy of this profile's settings: {exc}")
