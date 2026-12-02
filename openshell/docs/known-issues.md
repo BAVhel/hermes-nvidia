@@ -422,10 +422,14 @@ The review compares the folders an MCP server runs from: the folder of its progr
 the folders its `env` lists in `PATH`, `PYTHONPATH` and `NODE_PATH`. Revert turns a server off
 whose files changed. It keeps no copy of those files and puts none back.
 
+A folder that an argument names is compared in two cases. One is the value of `--directory`,
+`--project`, `--cwd`, `--prefix`, `--dir` or `-C`. The other is the first argument of `python`,
+`py`, `node`, `bun` or `deno` that is no option, when it names a folder.
+
 The review does not compare:
 
 - files a server loads from outside those folders: a `node_modules` folder further up, data
-  files, a folder that only an argument such as `--directory` names;
+  files, a folder that any other argument names (the folders a filesystem server works in);
 - a folder you add while the sandbox is on, until the next switch-on;
 - the files a shell hook or a cron job's script loads from outside `hooks` and `scripts`.
 

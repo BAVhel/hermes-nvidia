@@ -21,8 +21,9 @@ when the sandbox was switched on, and compares the home with it before the profi
 * ``revert_from_copies``  a revert without the look at the whole home, for when that look cannot be made: every
   saved copy that differs from the home's file comes back, and new files leave the folders that run.
   ``revert_within`` bounds either revert in time and tells a step that is late to change nothing more.
-  A configured MCP server is also the folders it runs from (beside its program, its ``cwd``, the search paths in
-  its ``env``): the record holds the sha256 of every file there, in the profile and in the folders granted with
+  A configured MCP server is also the folders it runs from (beside its program, its ``cwd``, a folder an argument
+  names with a flag such as ``--directory`` or hands to an interpreter, the search paths in its ``env``): the
+  record holds the sha256 of every file there, in the profile and in the folders granted with
   write access. A server whose folder differs is one row, and a revert turns that server off; no file is moved.
 * ``update_baseline_for_host_write``  after the launcher itself wrote a file or a config key for the user.
 * ``remember_kept`` / ``kept``  what the user kept at a hand-back, for as long as it is still in the home.
@@ -219,6 +220,12 @@ INDEX_NESTING = 64              # levels of lists and mappings in a job record t
 # write it (``_program_record``), and an entry whose folder differs at the review is one row (``_Diff._programs``).
 PROGRAM_SECTIONS = {"mcp_servers": "MCP server"}  # the settings whose entries are compared this way: their label
 PROGRAM_PATH_VARS = ("PATH", "PYTHONPATH", "NODE_PATH")  # the names in an entry's ``env`` that list folders
+# An argument names the folder a program runs from in two ways, and both are followed (``_Programs.folders_of``):
+# as the value of one of these flags (``--flag <folder>`` or ``--flag=<folder>``), and as the first argument that
+# is no option of one of these commands, which run the folder they are given (``python3.<n>`` is one of them
+# too). A folder that any other argument names is the program's work and is not followed.
+PROGRAM_FOLDER_FLAGS = ("--directory", "--project", "--cwd", "--prefix", "--dir", "-C")
+PROGRAM_INTERPRETERS = ("python", "python3", "pythonw", "py", "node", "bun", "deno")
 PROGRAM_ENTRIES_MAX = 200       # entries of those settings whose folders one record holds
 PROGRAM_FOLDERS_MAX = 8         # folders of one entry that are compared
 PROGRAM_TEXTS_MAX = 64          # texts of one entry that are followed to a folder (command, arguments, path parts)
@@ -1454,6 +1461,16 @@ def _contents(items: list) -> list:
         return [state for chunk in pool.map(read, chunks) for state in chunk]
 
 
+def _interpreter(command: Any) -> bool:
+    """Whether *command* is one of ``PROGRAM_INTERPRETERS``: by its base name, without ``.exe`` and without
+    case. ``python3.<n>`` is one as well."""
+    if not isinstance(command, str) or len(command) > PROGRAM_TEXT_MAX:
+        return False
+    name = command.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    name = name[:-4] if name.endswith(".exe") else name
+    return name in PROGRAM_INTERPRETERS or (name.startswith("python3.") and name[8:].isdigit())
+
+
 class _Programs:
     """One look at the folders the entries of ``PROGRAM_SECTIONS`` run from, for a record or for a review. It
     holds what is left of its limits (``PROGRAM_RECORD_ENTRIES``, ``PROGRAM_BYTES``) and what it found in each
@@ -1511,10 +1528,10 @@ class _Programs:
             kind = _kind_at(here)
         return kind if kind in ("file", "dir", "absent") else "unknown"
 
-    def _named(self, text: Any, base: str) -> Optional[str]:
+    def _path(self, text: Any, base: str) -> Optional[str]:
         """The path a text of an entry names, taken from the text alone, or None when the text is not followed:
-        no text, longer than ``PROGRAM_TEXT_MAX``, of more than one line, an address, or outside every folder
-        the sandbox can write. A relative path is taken from *base*."""
+        no text, longer than ``PROGRAM_TEXT_MAX``, of more than one line, or an address. A relative path is
+        taken from *base*."""
         if (not isinstance(text, str) or not text or len(text) > PROGRAM_TEXT_MAX or "\n" in text or "\0" in text
                 or "://" in text):
             return None
@@ -1523,39 +1540,65 @@ class _Programs:
             token = token.replace(name, self.home.path)
         if not token:
             return None
-        path = os.path.normpath(os.path.join(base, os.path.expanduser(token)))
-        return path if self.root_of(path) is not None else None
+        return os.path.normpath(os.path.join(base, os.path.expanduser(token)))
+
+    def _named(self, text: Any, base: str) -> Optional[str]:
+        """``_path`` of a text where that lies in a folder the sandbox can write, and None anywhere else."""
+        path = self._path(text, base)
+        return path if path is not None and self.root_of(path) is not None else None
 
     def folders_of(self, entry: Any) -> tuple[list, bool]:
         """``(folders, cut)`` for the settings of one MCP server: the folders it runs from that the sandbox can
         write, in the order the settings name them. These are its ``cwd``, the folder of each file its
-        ``command`` and its ``args`` name, and the folders its ``env`` lists under ``PROGRAM_PATH_VARS``. A
-        folder in one of the folders the review compares file by file (``TIER1_TREES``) is left to those rows.
+        ``command`` and its ``args`` name, a folder an argument names in one of two ways (``_roles``), and the
+        folders its ``env`` lists under ``PROGRAM_PATH_VARS``. A relative argument is taken from the last folder
+        that a folder flag named, else from the ``cwd``, else from the profile; where that folder is outside
+        what the sandbox can write, so is the argument. A folder in one of the folders the review compares file
+        by file (``TIER1_TREES``) is left to those rows.
         *cut*: the entry names more texts than ``PROGRAM_TEXTS_MAX`` or more folders than
         ``PROGRAM_FOLDERS_MAX``, so what it runs from cannot be told whole."""
         if not isinstance(entry, dict):
             return [], False
-        cwd = self._named(entry.get("cwd"), self.home.path)
-        base = cwd or self.home.path
+        cwd = self._path(entry.get("cwd"), self.home.path)
+        start = base = cwd or self.home.path
         args = entry.get("args") if isinstance(entry.get("args"), list) else []
-        named = [("file", text) for text in (entry.get("command"), *args)]
+        named = self._roles(entry.get("command"), args)
         env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
         for name, value in env.items():
             if str(name).upper() in PROGRAM_PATH_VARS and isinstance(value, str) and len(value) <= PROGRAM_PATHS_MAX:
                 named += [("dir", part) for part in value.split(os.pathsep)]
         cut = len(named) > PROGRAM_TEXTS_MAX
-        paths = [cwd] if cwd else []
+        paths = [cwd] if cwd and self.root_of(cwd) is not None else []
         for role, text in named[:PROGRAM_TEXTS_MAX]:
-            path = self._named(text, base)
+            if role == "flag":
+                continue
+            if role == "folder":
+                # The value of a folder flag, compared as a ``cwd`` is. What comes after it is taken from it
+                # when a folder is there; where the sandbox cannot write it, nothing is looked at.
+                path = self._path(text, base)
+                if path is None or len(path) > PROGRAM_TEXT_MAX:
+                    continue
+                kind = self.kind(path) if self.root_of(path) is not None else "outside"
+                if kind == "cut":
+                    cut = True
+                elif kind != "file":
+                    base = path if kind != "absent" else base
+                    paths += [path] if kind != "outside" else []
+                continue
+            path = self._named(text, start if role == "dir" else base)
             if path is None:
                 continue
-            if role == "file":
+            if role != "dir":
                 kind = self.kind(path)
                 if kind == "cut":
                     cut = True
                     continue
                 # A program that is there, one that is named by a path and appears later, and one behind a link:
-                # its folder. A bare word that names nothing is no path, and a folder is no program.
+                # its folder. A bare word that names nothing is no path, and a folder is no program, unless it
+                # is the folder an interpreter is given to run.
+                if kind == "dir" and role == "run":
+                    paths.append(path)
+                    continue
                 if kind == "dir" or (kind == "absent" and not ("/" in text or "\\" in text)):
                     continue
                 path = os.path.dirname(path)
@@ -1574,6 +1617,28 @@ class _Programs:
                 break
             found[os.path.normcase(path)] = path
         return list(found.values()), cut
+
+    @staticmethod
+    def _roles(command: Any, args: list) -> list:
+        """``(role, text)`` for a command and each of its arguments, in their order. ``flag``: one of
+        ``PROGRAM_FOLDER_FLAGS``, which names nothing itself. ``folder``: the value of such a flag, the argument
+        after it or the text after its ``=``. ``run``: the first argument that is no option and no value of a
+        folder flag, when the command is an interpreter (``_interpreter``): a folder there is what it runs.
+        ``file``: every other text, which is followed when it names a file."""
+        named, runs, value = [("file", command)], _interpreter(command), False
+        for arg in args:
+            name, joined, rest = arg.partition("=") if isinstance(arg, str) else ("", "", "")
+            if value:
+                named.append(("folder", arg))
+            elif name in PROGRAM_FOLDER_FLAGS:
+                named.append(("folder", rest) if joined else ("flag", arg))
+            elif runs and name and not name.startswith("-"):
+                named.append(("run", arg))
+                runs = False
+            else:
+                named.append(("file", arg))
+            value = named[-1][0] == "flag"
+        return named
 
     def state(self, path: str) -> dict:
         """What the program folder *path* holds, read once for this look. ``{"files": {name: state}}``: every
