@@ -513,3 +513,23 @@ it changes one of them. On Windows the review compares no permissions.
 A sandboxed agent can edit its own profile's `config.yaml` and so turn usage sharing on.
 That opens `telemetry.nousresearch.com` on port 443 and nothing else.
 See [Security](security.md#usage-data-shared-with-nous).
+
+## Website rules in spec.yaml
+
+### A rule of your own is not shown on the page
+
+A rule that you wrote or changed in `spec.yaml`, and that the page does not list as a
+destination, applies while the sandbox is on. The Sandbox page shows no row for it.
+See [How it works](how-it-works.md#website-rules-in-specyaml) for the rules the page lists.
+
+### A pattern that looks like the page's own
+
+A rule under a name the page makes, whose programs all end in `/python-*/python.exe` or
+`/python-*/bin/python3*`, counts as the page's rule whatever folder the pattern names.
+Hermes binds it to its own interpreter. Give a rule for another Python a name of your own.
+
+### A rule that OpenShell does not accept
+
+Hermes sends a rule of your own to OpenShell as written and checks only its shape.
+A rule that OpenShell does not accept keeps the sandbox from starting.
+Correct the rule in `spec.yaml`, or remove it.

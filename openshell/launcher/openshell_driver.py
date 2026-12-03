@@ -1834,10 +1834,36 @@ def folded_rule_name(kind: str, target: str, port: int, binary: Optional[str] = 
     return name
 
 
+# A rule's ``binaries`` are text a person can write into the stored policy. The launcher reads this many programs
+# of one rule and no path longer than this; the rest of a longer list and a longer path are never sent.
+MAX_RULE_PROGRAMS = 64
+MAX_PROGRAM = 4096
+
+
+def rule_as_read(rule: dict) -> Optional[dict]:
+    """*rule* with the programs the launcher reads of it: the first ``MAX_RULE_PROGRAMS`` entries of its
+    ``binaries``, without any whose path is longer than ``MAX_PROGRAM``. The rule itself when that is all of
+    them. None when the rule names programs and none of them is read: a rule reaches the sandbox with the
+    programs it names or with fewer, never with none in place of some."""
+    binaries = rule.get("binaries")
+    if not isinstance(binaries, list) or not binaries:
+        return rule
+    read = [b for b in binaries[:MAX_RULE_PROGRAMS]
+            if not (isinstance(b, dict) and isinstance(b.get("path"), str) and len(b["path"]) > MAX_PROGRAM)]
+    if len(read) == len(binaries):
+        return rule
+    return {**rule, "binaries": read} if read else None
+
+
 def network_rules(network: dict, binaries) -> dict:
     """Spec network -> OpenShell ``network_policies``: one rule per destination, usable by Hermes's
     interpreter and everything it starts (OpenShell matches a rule's binaries against ancestors), or
-    by one program when the rule names it. Rules the enforcer added on approval pass through."""
+    by one program when the rule names it. Rules the enforcer added on approval and rules a person wrote
+    into the stored policy pass through as written, with the programs ``rule_as_read`` leaves. The page's own
+    rule whose endpoints a person gave settings (``spec.page_rule``) is as written too, with *binaries* as its
+    programs: the file's pattern stands for the interpreter the driver runs."""
+    from .spec import page_rule
+
     rules = {}
     for r in network.get("allow") or []:
         bins = [r["binary"]] if r.get("binary") else list(binaries)
@@ -1851,7 +1877,10 @@ def network_rules(network: dict, binaries) -> dict:
     for name, rule in (network.get("approved") or {}).items():
         # A tool category whose services all carry a credential is approved by a rule without endpoints (the
         # credential's provider opens its hosts): it stands for the approval and is no rule of the policy.
-        if rule.get("endpoints"):
+        if not rule.get("endpoints"):
+            continue
+        rule = {**rule, "binaries": [{"path": b} for b in binaries]} if page_rule(name, rule) else rule_as_read(rule)
+        if rule is not None:
             rules.setdefault(name, rule)
     return rules
 
@@ -2006,30 +2035,68 @@ def passthrough(rules: dict, reserved=()) -> dict:
     return out
 
 
+# What an endpoint of a destination's rule holds in the running policy: the address ``network_rules`` writes, the
+# TLS mode ``passthrough`` sets, and the port list a gateway can give beside the port.
+_ADDRESS_KEYS = frozenset({"host", "port", "ports", "tls", "allowed_ips"})
+
+
+def _holds_more(mapping: dict, known) -> bool:
+    """Whether *mapping* has a value under a key outside *known*. A gateway can list a field it leaves empty."""
+    return any(value for key, value in mapping.items() if key not in known)
+
+
+def _built_destination(name: str, rule: dict, own: list) -> Optional[dict]:
+    """The destination a rule of the running policy stands for when it is one ``network_rules`` builds: one
+    endpoint that holds an address and nothing else, under the destination's name (``rule_name``; nothing is
+    built under the short form), with the driver's own programs (*own*) or, under the name for one program,
+    that program. None for any other rule."""
+    endpoints, binaries = rule.get("endpoints") or [], rule.get("binaries") or []
+    if len(endpoints) != 1 or len(binaries) > max(len(own), 1):
+        return None
+    ep = endpoints[0]
+    if not isinstance(ep, dict) or _holds_more(ep, _ADDRESS_KEYS):
+        return None
+    if any(not isinstance(b, dict) or _holds_more(b, ("path",)) for b in binaries):
+        return None
+    paths = [b.get("path") for b in binaries]
+    try:
+        port = int(ep.get("port") or 0)
+    except (TypeError, ValueError):
+        return None
+    ips = ep.get("allowed_ips") or []
+    if ep.get("host") and not ips:
+        kind, target, entry = "site", ep["host"], {"host": ep["host"], "port": port}
+    elif not ep.get("host") and len(ips) == 1:
+        kind, target, entry = "addr", ips[0], {"cidr": ips[0], "port": port}
+    else:
+        return None
+    if not isinstance(target, str):
+        return None
+    if paths == own and name == rule_name(kind, target, port):
+        return entry
+    program = paths[0] if len(paths) == 1 else None
+    if (kind == "site" and isinstance(program, str) and len(program) <= MAX_PROGRAM
+            and name == rule_name(kind, target, port, program)):
+        return {**entry, "binary": program}
+    return None
+
+
 def network_from_policy(policy: dict, binaries) -> dict:
-    """OpenShell base policy -> spec network (inverse of network_rules)."""
+    """OpenShell base policy -> spec network (inverse of network_rules). A rule under the page's prefix is a
+    destination only when it is one ``network_rules`` builds (``_built_destination``); a rule with any other
+    programs or endpoint text passes through as written, like a rule under another name."""
     allow, approved = [], {}
+    own = [str(b) for b in binaries]
     for name, rule in sorted((policy.get("network_policies") or {}).items()):
         if name.startswith("_provider_"):
             continue  # contributed by an attached provider (effective views only), not the sandbox's own
         if name.startswith(usage_data.BUILTIN_PREFIX):
             continue  # the launcher's own (usage_data.py): never a destination or a grant of the user's
-        if not name.startswith(RULE_PREFIX):
+        entry = _built_destination(name, rule, own) if name.startswith(RULE_PREFIX) else None
+        if entry is None:
             approved[name] = rule
-            continue
-        bins = [b.get("path") for b in rule.get("binaries") or []]
-        binary = bins[0] if len(bins) == 1 and bins != list(binaries) else None
-        for ep in rule.get("endpoints") or []:
-            port = int(ep.get("port") or 0)
-            if ep.get("host"):
-                entry = {"host": ep["host"], "port": port}
-                if binary:
-                    entry["binary"] = binary
-                if entry not in allow:
-                    allow.append(entry)
-            for ip in ep.get("allowed_ips") or []:
-                if not ep.get("host") and {"cidr": ip, "port": port} not in allow:
-                    allow.append({"cidr": ip, "port": port})
+        elif entry not in allow:
+            allow.append(entry)
     out = {"egress": "deny", "allow": allow}
     if approved:
         out["approved"] = approved

@@ -201,3 +201,38 @@ that holds its shell.
 | `openshell/<profile>/quarantine` | Files the launcher took out of the profile folder |
 | `openshell/<profile>/audit` | The audit log |
 | `openshell/runtime/` | The installed OpenShell and the gateway. On Windows also `programs/`, with MXC's `wxc-exec` and the sandbox's shell, each alone in a folder. |
+
+### Website rules in `spec.yaml`
+
+`spec.yaml` holds the sandbox's policy. Its `network_policies` are the website rules.
+The Sandbox page writes one rule for each destination. The rule's name starts with `hermes_site_`
+or `hermes_addr_`, its endpoint holds the host or address and the port, and its programs are a
+pattern for the interpreters of the installed Hermes runtime.
+
+Hermes sets the programs of such a rule at every start: the rule is open for the interpreter
+that runs Hermes in the sandbox and for what that interpreter starts.
+
+A rule that you edit in the file keeps what you wrote:
+
+- With one other program on a website rule, the page lists the destination as "Only for" that
+  program, and the sandbox gets the rule for that program alone. Write the program as a full
+  path that starts with `/` and holds no space.
+- With more settings on the endpoint and the page's pattern left as the programs, the sandbox
+  gets the endpoint as written, open for the interpreter that runs Hermes. The file keeps the
+  pattern and your settings. The page does not list such a rule.
+- Any other text stays in the file, and the sandbox gets the rule as written: several programs,
+  a program beside the page's pattern, a program written in another way, endpoint settings
+  beside a program of your own, another program on an address rule. The page does not list
+  such a rule.
+- A rule under a name of your own is kept and sent as written too.
+
+The page does not add a destination under whose name you wrote a rule of your own. It answers
+"spec.yaml has its own rule for" with the destination: change the rule in the file.
+
+Two rules of the file can belong under one name: a rule of your own under the name the page
+makes for a destination, and another rule that the page saves under that name. Your rule
+stands alone. The other rule opens nothing and leaves the file at the next save.
+
+Hermes reads up to 64 programs of a rule, and a program's path up to 4,096 characters.
+What lies past either limit does not reach the sandbox, and a rule left without a program
+opens nothing.

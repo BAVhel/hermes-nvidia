@@ -21,11 +21,15 @@ spec.yaml::
         read_only: []
         # deny: [...]      # optional extra paths to hide. Windows hides them with the launcher's own
                            # through driver_config.mxc.denied_paths and never sends this key to OpenShell.
-      network_policies:    # websites and addresses; rules named hermes_<kind>_<target>_<port>_<hash> are the
-        hermes_site_api_example_com_443_<hash>:   # page's own (openshell_driver.rule_name), any other rule
-          name: hermes_site_api_example_com_443_<hash>   # (an approved request) is kept as it is
-          endpoints: [{host: api.example.com, port: 443}]
-          binaries: [{path: <Hermes's interpreter>}]   # rebound by each driver to the one it runs
+      network_policies:    # websites and addresses. The page writes one rule per destination, under the name
+        hermes_site_api_example_com_443_<hash>:   # hermes_<kind>_<target>_<port>_<hash> (openshell_driver.rule_name),
+          name: hermes_site_api_example_com_443_<hash>   # with an endpoint that holds the address alone and
+          endpoints: [{host: api.example.com, port: 443}]   # the programs ``hermes_binaries`` gives: each driver
+          binaries: [{path: <Hermes's interpreter>}]   # binds such a rule to the interpreter it runs.
+                           # Under such a name, one other program makes the rule a destination for that program,
+                           # and settings a person wrote on an endpoint reach the sandbox beside the interpreter
+                           # the driver binds. A rule with any other text, and a rule under another name (an
+                           # approved request), is kept and reaches the sandbox as written.
 
 In memory, ``load_spec`` also gives the page's view of the policy (``folders`` and ``network``:
 ``{egress, allow: [{host|cidr, port[, binary]}], approved: {name: rule}}``); ``save_spec`` writes the
@@ -353,12 +357,13 @@ _PROVIDER_RULE_PREFIX = "_provider_"  # OpenShell reserves it for rules attached
 
 
 def hermes_binaries() -> list[str]:
-    """The program a stored rule names when it applies to Hermes and everything Hermes starts.
+    """The programs the page writes into a destination's rule when it applies to Hermes and everything Hermes
+    starts: the interpreters of the Hermes runtime store, as a pattern.
 
-    Informational in the stored document: a rule's name (``openshell_driver.rule_name`` of the destination
-    without a program) is what marks it, and each driver binds such rules to the interpreter it really
-    runs (the image's on Linux; on Windows the host runtime's leaf ``python.exe``, which is the
-    process that opens the connection)."""
+    A rule under a destination's name (``openshell_driver.rule_name`` of the destination without a program)
+    whose programs all have this form (``own_program``) is the page's own, and each driver binds it to the
+    interpreter it really runs (the image's on Linux; on Windows the host runtime's leaf ``python.exe``, which
+    is the process that opens the connection). Programs of another form are a person's own text and stay."""
     if os.name == "nt":
         store = os.environ.get("HERMES_RUNTIME_DIR") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "hermes", "tools")
         return [Path(store).as_posix() + "/python-*/python.exe"]
@@ -368,6 +373,26 @@ def hermes_binaries() -> list[str]:
         return list(DEFAULT_BINARIES)
     store = os.environ.get("HERMES_RUNTIME_DIR") or os.path.join(os.path.expanduser("~"), ".hermes", "tools")
     return [Path(store).as_posix() + "/python-*/bin/python3*"]
+
+
+# The two endings ``hermes_binaries`` gives the interpreters of a store, on Windows and on Linux. The store folder
+# in front of them follows the computer and its environment, so the ending is what tells the page's text.
+_OWN_PROGRAM_ENDS = ("/python-*/python.exe", "/python-*/bin/python3*")
+
+
+def own_program(path) -> bool:
+    """Whether *path* is a program ``hermes_binaries`` writes, on any computer: one of its two forms whatever
+    store folder it names, or a program this build names itself (``openshell_driver.DEFAULT_BINARIES``)."""
+    from .openshell_driver import DEFAULT_BINARIES, MAX_PROGRAM
+
+    return (isinstance(path, str) and len(path) <= MAX_PROGRAM
+            and (path.endswith(_OWN_PROGRAM_ENDS) or path in DEFAULT_BINARIES))
+
+
+def _listed_program(path: str) -> bool:
+    """Whether the page can list *path* as the one program of a destination: a full path inside the sandbox
+    without white space, which is what ``allow_entry`` accepts for a program."""
+    return path.startswith("/") and not any(c.isspace() for c in path)
 
 
 def _rule_name(kind: str, target: str, port: int, binary: str | None = None) -> str:
@@ -397,14 +422,20 @@ def _stored_rule(stored_rules: dict, name: str, entry: dict) -> dict | None:
     return None
 
 
+def _entry_name(entry: dict) -> str:
+    """The name a save stores the rule of the destination *entry* under."""
+    if entry.get("host"):
+        return _rule_name("site", entry["host"], int(entry["port"]), entry.get("binary"))
+    return _rule_name("addr", entry["cidr"], int(entry["port"]))
+
+
 def site_rule(entry: dict) -> tuple[str, dict]:
     """One allowed destination, as the page edits it, -> ``(name, OpenShell network rule)``."""
     binary = entry.get("binary")
+    name = _entry_name(entry)
     if entry.get("host"):
-        name = _rule_name("site", entry["host"], int(entry["port"]), binary)
         endpoint = {"host": entry["host"], "port": int(entry["port"])}
     else:
-        name = _rule_name("addr", entry["cidr"], int(entry["port"]))
         endpoint = {"port": int(entry["port"]), "allowed_ips": [entry["cidr"]]}
     binaries = [binary] if binary else hermes_binaries()
     return name, {"name": name, "endpoints": [endpoint], "binaries": [{"path": b} for b in binaries]}
@@ -416,7 +447,8 @@ def policy_document(spec: dict) -> dict:
     The stored document (``spec["policy"]``) supplies what the page does not edit: other sections,
     deny paths, and the full text of every rule still listed, so a rule's L7 settings survive. Every
     destination is written under its own name (``openshell_driver.rule_name``), also one the stored document
-    holds under the short form."""
+    holds under the short form. A rule that the launcher sends in another form than the file holds it in keeps
+    the file's text (``_file_text``)."""
     base = copy.deepcopy(spec.get("policy") or {})
     network = network_policy(spec)
     folders = spec.get("folders") or []
@@ -439,9 +471,18 @@ def policy_document(spec: dict) -> dict:
             raise LayoutError(f"These two destinations cannot be saved together: {_target_text(listed[name])} "
                               f"and {_target_text(entry)}.")
         listed[name] = entry
-        rules[name] = _stored_rule(stored_rules, name, entry) or rule
+        if name in (network.get("approved") or {}):
+            # One name holds one rule, and the rule under this name is a person's own text.
+            raise LayoutError(f"spec.yaml has its own rule for {_target_text(entry)}; edit it there.")
+        kept = _stored_rule(stored_rules, name, entry)
+        held = stored_rules.get(name)
+        if kept is None and isinstance(held, dict) and _destinations(name, held) is None:
+            # The file's rule under this name is a person's own text, and the destination comes from the reader
+            # of the running policy: a rule that names exactly the driver's programs reads as the page's there.
+            kept = copy.deepcopy(held)
+        rules[name] = kept or rule
     for name, rule in (network.get("approved") or {}).items():
-        rules.setdefault(name, copy.deepcopy(rule))
+        rules.setdefault(name, copy.deepcopy(_file_text(name, rule, stored_rules.get(name))))
     for key in _POLICY_KEYS[1:]:
         if key == "filesystem_policy":
             doc[key] = fs
@@ -451,6 +492,33 @@ def policy_document(spec: dict) -> dict:
         elif key in base:
             doc[key] = base[key]
     return doc
+
+
+def _file_text(name: str, rule: dict, held) -> dict:
+    """The text a save stores for the rule *name* that the network names as *rule*, while the file holds *held*
+    under that name. The launcher sends some rules in another form than the file's: a rule under the page's
+    prefix that is kept as written gets the interpreter bound (``page_rule``) or the programs
+    ``openshell_driver.rule_as_read`` leaves, in the spelling of the driver, and the reader of the running
+    policy hands back what was sent. The file is the only writer of such a rule, so its text stands. Under any
+    other name the file's text stands when the launcher read its programs in part and *rule* names none but
+    those."""
+    from .openshell_driver import RULE_PREFIX, rule_as_read
+
+    if not isinstance(held, dict):
+        return rule
+    if name.startswith(RULE_PREFIX):
+        return held if _destinations(name, held) is None else rule
+    read = rule_as_read(held)
+    if read is None or read is held:
+        return rule
+    sent = {_slashed(b.get("path")) for b in read.get("binaries") or [] if isinstance(b, dict)}
+    back = [b.get("path") if isinstance(b, dict) else None for b in rule.get("binaries") or []]
+    return held if all(_slashed(path) in sent for path in back) else rule
+
+
+def _slashed(path) -> str:
+    """A program's path with one kind of slash: the Windows driver sends a drive path with backslashes."""
+    return str(path).replace("\\", "/")
 
 
 def _target_text(entry: dict) -> str:
@@ -506,8 +574,14 @@ def view_from_policy(doc) -> tuple[list[dict], dict]:
     """A stored OpenShell policy -> ``(folders, network)`` as the settings page edits them.
 
     A ``hermes_`` rule becomes a destination only when regenerating it from that destination gives the
-    same name, or the short form of it that a saved policy can hold; anything else (approved requests,
-    hand-written rules) passes through as ``approved``."""
+    same name, or the short form of it that a saved policy can hold, and its text is a destination's
+    (``_destinations``); anything else (approved requests, hand-written rules, a rule of the page that a
+    person gave other programs or endpoint settings) passes through as ``approved``, as written.
+
+    One name holds one rule. A destination whose rule a save stores under the name of a rule that is kept as
+    written is not listed: the kept rule stands alone, and the file is saved as it loads."""
+    from .openshell_driver import RULE_PREFIX
+
     check_policy_document(doc)
     fs = doc.get("filesystem_policy") or {}
     folders = ([{"path": str(p), "access": "rw"} for p in fs.get("read_write") or []]
@@ -519,6 +593,9 @@ def view_from_policy(doc) -> tuple[list[dict], dict]:
             approved[name] = rule
             continue
         allow += [e for e in entries if e not in allow]
+    kept = {name for name in approved if name.startswith(RULE_PREFIX)}
+    if kept:
+        allow = [e for e in allow if _entry_name(e) not in kept]
     network = {"egress": "deny", "allow": allow}
     if approved:
         network["approved"] = approved
@@ -526,11 +603,19 @@ def view_from_policy(doc) -> tuple[list[dict], dict]:
 
 
 def _destinations(name: str, rule: dict) -> list[dict] | None:
+    """The destinations the stored rule *name* stands for on the page, or None for a rule that is kept as
+    written. A destination's rule is under a name the page makes for it, each endpoint holds the address
+    alone, and its programs are the page's own (``own_program``; none counts too) or exactly one other program
+    the page can list: the destination is then one for that program. The programs are a file's text: a list
+    longer than ``MAX_RULE_PROGRAMS`` and a path longer than ``MAX_PROGRAM`` are no destination's."""
     from .openshell_driver import RULE_PREFIX
 
     if not name.startswith(RULE_PREFIX):
         return None
-    paths = [b.get("path") for b in rule.get("binaries") or []]
+    paths = _program_paths(rule)
+    if paths is None:
+        return None
+    own = all(own_program(p) for p in paths)
     out = []
     for ep in rule.get("endpoints") or []:
         try:
@@ -541,12 +626,20 @@ def _destinations(name: str, rule: dict) -> list[dict] | None:
         if not isinstance(target, str) or len(target) > MAX_HOST:
             return None  # no destination the page can have saved
         if ep.get("host") and not ep.get("allowed_ips"):
+            if set(ep) - {"host", "port"}:
+                return None  # settings the page does not write: the endpoint is kept and sent as written
             entry = {"host": str(ep["host"]).lower(), "port": port}
             if len(paths) == 1 and name in _rule_names("site", entry["host"], port, paths[0]):
                 entry["binary"] = paths[0]
             elif name not in _rule_names("site", entry["host"], port):
                 return None
+            elif not own:
+                if len(paths) != 1 or not _listed_program(paths[0]):
+                    return None
+                entry["binary"] = paths[0]
         elif not ep.get("host") and len(ep.get("allowed_ips") or []) == 1:
+            if set(ep) - {"port", "allowed_ips"} or not own:
+                return None  # the page lists an address for Hermes alone
             entry = {"cidr": str(ep["allowed_ips"][0]), "port": port}
             if name not in _rule_names("addr", entry["cidr"], port):
                 return None
@@ -554,6 +647,66 @@ def _destinations(name: str, rule: dict) -> list[dict] | None:
             return None
         out.append(entry)
     return out or None
+
+
+def _program_paths(rule: dict) -> list | None:
+    """The paths of a stored rule's programs when the list is one the page lists or the drivers bind: at most
+    ``MAX_RULE_PROGRAMS`` entries, each a path alone, none longer than ``MAX_PROGRAM``. None for any other
+    list: the programs are a file's text, and a longer list or path is not scanned."""
+    from .openshell_driver import MAX_PROGRAM, MAX_RULE_PROGRAMS
+
+    binaries = rule.get("binaries") or []
+    if not isinstance(binaries, list) or len(binaries) > MAX_RULE_PROGRAMS:
+        return None
+    if any(not isinstance(b, dict) or set(b) != {"path"} for b in binaries):
+        return None
+    paths = [b["path"] for b in binaries]
+    return None if any(not isinstance(p, str) or len(p) > MAX_PROGRAM for p in paths) else paths
+
+
+def page_rule(name: str, rule: dict) -> bool:
+    """Whether the stored rule *name* is the page's own by its name and its programs: each endpoint names an
+    address whose rule the page stores under *name* (``openshell_driver.rule_name`` without a program, or its
+    short form), and the programs are the page's own (``own_program``) or there is none. The drivers bind such
+    a rule to the interpreter they run, whatever else its endpoints hold (``openshell_driver.network_rules``):
+    settings a person wrote on an endpoint reach the sandbox as written, and the file keeps them beside the
+    page's programs."""
+    from .openshell_driver import RULE_PREFIX, folded_rule_name, rule_name
+
+    if not name.startswith(RULE_PREFIX):
+        return False
+    paths = _program_paths(rule)
+    if paths is None or not all(own_program(p) for p in paths):
+        return False
+    endpoints = rule.get("endpoints")
+    if not isinstance(endpoints, list) or not endpoints:
+        return False
+    named: set = set()  # the addresses found under *name*: the endpoints are a file's text, each is read once
+    for ep in endpoints:
+        address = _address(ep)
+        if address is None:
+            return False
+        if address not in named:
+            if name != folded_rule_name(*address) and name != rule_name(*address):
+                return False
+            named.add(address)
+    return True
+
+
+def _address(ep) -> tuple[str, str, int] | None:
+    """``(kind, target, port)`` of the address a stored endpoint names, as the page names its rule: a host, or
+    the first address block of an endpoint without one. None when it names no address a destination has."""
+    if not isinstance(ep, dict):
+        return None
+    try:
+        port = int(ep.get("port") or 0)
+    except (TypeError, ValueError):
+        return None
+    host, blocks = ep.get("host"), ep.get("allowed_ips")
+    target = host if host else (blocks[0] if isinstance(blocks, list) and blocks else None)
+    if not isinstance(target, str) or not target or len(target) > MAX_HOST:
+        return None
+    return ("site", target.lower(), port) if host else ("addr", target, port)
 
 
 def set_policy(layout: ProfileLayout, doc) -> dict:

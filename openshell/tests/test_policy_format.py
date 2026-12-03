@@ -102,19 +102,21 @@ def test_what_the_view_does_not_model_survives_a_page_edit(layout, tmp_path):
                                 "hermes_site_hand_written_443": two_endpoints}}
     spec = S.set_policy(layout, doc)
     net = S.network_policy(spec)
-    assert net["allow"] == [{"host": "api.github.com", "port": 443}]
-    assert set(net["approved"]) == {"allow_example_com_443", "hermes_site_hand_written_443"}
+    assert net["allow"] == []  # a rule with L7 settings is no destination of the page's: it is kept as written
+    assert set(net["approved"]) == {"allow_example_com_443", "hermes_site_api_github_com_443",
+                                    "hermes_site_hand_written_443"}
     # A folder edit from the page: the rule's L7 settings, the deny path and the approved rules stay.
     spec = S.update_spec(layout, folders=[{"path": str(rw), "access": "rw"}, {"path": str(ro), "access": "ro"}])
     stored = _on_disk(layout)["policy"]
-    assert "hermes_site_api_github_com_443" not in stored["network_policies"]  # saved under the rule's full name
-    assert stored["network_policies"][GITHUB] == {**l7, "name": GITHUB}
+    assert GITHUB not in stored["network_policies"]
+    assert stored["network_policies"]["hermes_site_api_github_com_443"] == l7  # under its own name, as written
     assert stored["network_policies"]["allow_example_com_443"] == approved["allow_example_com_443"]
     assert stored["network_policies"]["hermes_site_hand_written_443"] == two_endpoints
     assert stored["filesystem_policy"]["deny"] == [str(rw / ".secrets")]
     assert stored["filesystem_policy"]["read_only"] == [str(ro)]
-    # Removing the destination on the page removes its rule; approved rules are kept unless named away.
-    S.update_spec(layout, network={"egress": "deny", "allow": [], "approved": net["approved"]})
+    # Approved rules are kept unless named away.
+    kept = {name: rule for name, rule in net["approved"].items() if name != "hermes_site_api_github_com_443"}
+    S.update_spec(layout, network={"egress": "deny", "allow": [], "approved": kept})
     stored = _on_disk(layout)["policy"]
     assert not [name for name in stored["network_policies"] if "api_github_com" in name]
     assert "allow_example_com_443" in stored["network_policies"]

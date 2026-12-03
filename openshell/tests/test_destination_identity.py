@@ -227,9 +227,9 @@ def test_every_edit_of_the_page_is_what_is_saved(fake_home, case, edits):  # noq
 
 # -- a policy saved under the short rule names -----------------------------------------------------------------
 
-L7 = {"host": "api-one.example", "port": 443, "protocol": "rest", "access": "read-only"}
+PLAIN = {"host": "api-one.example", "port": 443}
 SHORT = {
-    "hermes_site_api_one_example_443": {"name": "hermes_site_api_one_example_443", "endpoints": [dict(L7)],
+    "hermes_site_api_one_example_443": {"name": "hermes_site_api_one_example_443", "endpoints": [dict(PLAIN)],
                                         "binaries": [{"path": "/store/python-*/bin/python3*"}]},
     "hermes_site_download_example_443_53c22190": {"name": "hermes_site_download_example_443_53c22190",
                                                   "endpoints": [{"host": "download.example", "port": 443}],
@@ -262,13 +262,14 @@ def test_a_policy_saved_under_the_short_names_reads_as_it_stands_and_is_saved_un
     rules = stored(layout)
     assert set(rules) == {name_of(FIRST), name_of(ONE_A), name_of(block("10.0.0.0/8")), "allow_example_com_443"}
     kept = rules[name_of(FIRST)]
-    assert kept == {"name": name_of(FIRST), "endpoints": [L7], "binaries": SHORT["hermes_site_api_one_example_443"]["binaries"]}
+    assert kept == {"name": name_of(FIRST), "endpoints": [PLAIN],
+                    "binaries": SHORT["hermes_site_api_one_example_443"]["binaries"]}
     assert rules[name_of(ONE_A)]["binaries"] == [{"path": A}]
     assert rules["allow_example_com_443"] == SHORT["allow_example_com_443"]
     assert S.load_spec(layout)["network"] == answered["network"]
     # and the page's next edits act on single destinations
     assert save(layout, [FIRST, SECOND, ONE_A]) == [FIRST, SECOND, ONE_A]
-    assert stored(layout)[name_of(FIRST)]["endpoints"] == [L7]  # the rule's own settings stay with its destination
+    assert stored(layout)[name_of(FIRST)] == kept  # the rule's stored text stays with its destination
     assert save(layout, [SECOND]) == [SECOND] == S.load_spec(layout)["network"]["allow"]
 
 
