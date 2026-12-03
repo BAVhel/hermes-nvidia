@@ -46,7 +46,7 @@ from .layout import LayoutError
 from .local_models_page import LocalModelsRoutes
 from .proxy import HostHandler, Request
 from .settings_view import MOVE_WHILE_ON, config_payload, key_rows, status_providers
-from .spec import allow_entry, folder_from_entry, folders_from_body, network_from_body, network_policy, update_spec
+from .spec import allow_entry, edit_folders, edit_network, folder_from_entry, network_policy, update_spec
 from .switch import (Tickets, clear_marker, hand_back, host_serve, needs_an_answer, needs_answer, not_stopped,
                      review, switch_view, unregister)
 
@@ -282,16 +282,17 @@ class HostRoutes:
         return 200, payload, {}
 
     async def _put_folders(self, req: Request, body: bytes):
-        return await self._edit_spec(body, lambda data: {"folders": folders_from_body(data, self._sup.layout)})
+        """One folder change (``spec.changed_folders``), applied to the list the saved spec holds."""
+        return await self._edit_spec(body, lambda data: edit_folders(self._sup.layout, data))
 
     async def _put_network(self, req: Request, body: bytes):
-        """Saved on the host first; where the driver applies network rules live and a sandbox runs,
+        """One network change (``spec.changed_network``), applied to the policy the saved spec holds.
+        Saved on the host first; where the driver applies network rules live and a sandbox runs,
         applied now too (nothing pends). A live apply that fails leaves the edit saved and pending."""
         caps = self._sup.driver.capabilities()
-        approved = network_policy(self._sup.spec).get("approved")
-        status, payload, extra = await self._edit_spec(body, lambda data: {"network": network_from_body(
-            data, host_loopback=caps["host_loopback"], rules=tuple(caps.get("network_rules", ("cidr",))),
-            allow_all=caps.get("egress_allow_all", True), approved=approved)})
+        status, payload, extra = await self._edit_spec(body, lambda data: edit_network(
+            self._sup.layout, data, host_loopback=caps["host_loopback"],
+            rules=tuple(caps.get("network_rules", ("cidr",))), allow_all=caps.get("egress_allow_all", True)))
         if status != 200 or not (caps.get("network_live") and self._sup.running()):
             return status, payload, extra
         try:
@@ -403,15 +404,15 @@ class HostRoutes:
             self._sup.adopt_network(spec)
         return network_policy(spec)
 
-    async def _edit_spec(self, body: bytes, changes_for):
-        """Validate on the host, save the spec atomically, answer with the spec read back."""
+    async def _edit_spec(self, body: bytes, edit):
+        """Validate on the host, save the spec atomically, answer with the spec read back. ``edit(data)`` reads
+        the saved spec, applies the body's change to it and saves it in one step."""
         data, error = _json_body(body)
         if error:
             return error
         async with self._spec_lock:
             try:
-                changes = await asyncio.to_thread(changes_for, data)
-                spec = await asyncio.to_thread(update_spec, self._sup.layout, **changes)
+                spec = await asyncio.to_thread(edit, data)
             except LayoutError as exc:
                 return 422, {"detail": str(exc)}, {}
             self._sup.set_spec(spec)

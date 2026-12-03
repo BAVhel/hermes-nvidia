@@ -16,13 +16,11 @@ def test_the_row_of_a_model_address_says_how_the_sandbox_reaches_it(run):  # noq
 
 A, B = "/opt/test/client-a", "/opt/test/client-b"
 ONE_A = {"host": "download.example", "port": 443, "binary": A}
-ONE_B = {"host": "download.example", "port": 443, "binary": B}
 EVERY = {"host": "download.example", "port": 443}
-CONTROL = {"host": "control.example", "port": 443}
 
 
-def _put(allow):
-    return ["/network", "PUT", {"egress": "deny", "allow": allow}]
+def _remove(rule):
+    return ["/network", "PUT", {"remove": rule}]
 
 
 def test_a_destination_for_one_program_is_a_row_of_its_own_that_names_the_program(run):  # noqa: F811
@@ -38,6 +36,6 @@ def test_a_destination_for_one_program_is_a_row_of_its_own_that_names_the_progra
 
 def test_remove_on_one_programs_row_leaves_the_other_rules_of_that_host(run):  # noqa: F811
     found = run["programRules"]
-    assert found["removeFirst"] == _put([ONE_B, EVERY, CONTROL])
-    assert found["removeEveryProgram"] == _put([ONE_A, ONE_B, CONTROL])
-    assert found["twoHosts"] == _put([{"host": "backup.example", "port": 443, "binary": B}])
+    assert found["removeFirst"] == _remove(ONE_A)
+    assert found["removeEveryProgram"] == _remove(EVERY)
+    assert found["twoHosts"] == _remove(ONE_A)

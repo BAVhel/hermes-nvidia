@@ -2089,4 +2089,85 @@ try {
   out.programRules.error = String(error && error.stack ? error.stack : error)
 }
 
+// -- an edit names the one change it makes -----------------------------------------------------------------------
+// A dialog is opened on the page as it was drawn. The config answer then changes (another window removed an entry
+// and added one) and the page is drawn again. The dialog that stayed open is confirmed: the request names what the
+// dialog named, and the one-click edits name their one row.
+out.oneChange = {}
+try {
+  const bodies = sent => sent.map(([path, method, body]) => ({ path, method, body }))
+  const kept = { host: 'kept.example', port: 443 }
+  const removedElsewhere = { host: 'removed.example', port: 443 }
+  const addedElsewhere = { host: 'added-elsewhere.example', port: 443 }
+  const named = { host: 'new.example', port: 443 }
+  const forOneProgram = { host: 'tool.example', port: 8443, binary: '/opt/test/client' }
+  const addressBlock = { cidr: '203.0.113.0/24', port: 22 }
+  const drawNetwork = (network, sent, asked) =>
+    P.NetworkSection({
+      config: { network, endpoints: [], capabilities: {} },
+      status: {},
+      send: (...args) => sent.push(args),
+      sendQuietly: (...args) => sent.push(args),
+      pending: false,
+      ask: dialog => asked.push(dialog)
+    })
+  const internetSelect = tree => deep(deep(tree, 'Row').find(row => row.props.title === 'Internet access').props.access, 'Select')[0]
+  const sent = []
+  const asked = []
+  const before = drawNetwork({ egress: 'deny', allow: [kept, removedElsewhere] }, sent, asked)
+  deep(before, 'AddButton')[0].props.onClick()
+  internetSelect(before).props.onValueChange('allow')
+  const after = drawNetwork({ egress: 'deny', allow: [kept, addedElsewhere] }, sent, asked)
+  const confirm = asked[0].next(named)
+  confirm.run()
+  asked[1].run()
+  deep(after, 'Row').find(row => row.props.title === kept.host).props.action.props.onClick()
+  internetSelect(drawNetwork({ egress: 'allow', allow: [kept, addedElsewhere] }, sent, asked)).props.onValueChange('deny')
+  const lists = deep(drawNetwork({ egress: 'deny', allow: [forOneProgram, addressBlock] }, sent, asked), 'List')
+  for (const row of deep(lists[lists.length - 1], 'Row')) row.props.action.props.onClick()
+  out.oneChange.network = {
+    dialogs: asked.map(dialog => dialog.kind),
+    confirm: { title: confirm.title, target: confirm.target, confirmLabel: confirm.confirmLabel },
+    sent: bodies(sent)
+  }
+} catch (error) {
+  out.oneChange.error = String(error && error.stack ? error.stack : error)
+}
+try {
+  const bodies = sent => sent.map(([path, method, body]) => ({ path, method, body }))
+  const kept = { path: '/home/you/kept', access: 'ro' }
+  const removedElsewhere = { path: '/home/you/removed', access: 'ro' }
+  const addedElsewhere = { path: '/home/you/added-elsewhere', access: 'rw' }
+  const named = { path: '/home/you/new', access: 'rw' }
+  const drawFolders = (folders, sent, asked) =>
+    P.FoldersSection({
+      config: { folders, profile_folder: '/home/you/.hermes' },
+      status: {},
+      send: (...args) => sent.push(args),
+      sendQuietly: (...args) => sent.push(args),
+      pending: false,
+      ask: dialog => asked.push(dialog)
+    })
+  const rowOf = (tree, folder) => deep(tree, 'Row').find(row => row.props.sub === folder.path)
+  const sent = []
+  const asked = []
+  const before = drawFolders([kept, removedElsewhere], sent, asked)
+  before.props.aside.props.onClick()
+  rowOf(before, kept).props.access.props.onChange('rw')
+  const after = drawFolders([kept, addedElsewhere], sent, asked)
+  const confirm = asked[0].next(named)
+  confirm.run()
+  asked[1].run()
+  rowOf(after, kept).props.action.props.onClick()
+  rowOf(after, addedElsewhere).props.access.props.onChange('ro')
+  out.oneChange.folders = {
+    dialogs: asked.map(dialog => dialog.kind),
+    confirm: { title: confirm.title, target: confirm.target, confirmLabel: confirm.confirmLabel },
+    write: { title: asked[1].title, target: asked[1].target, confirmLabel: asked[1].confirmLabel },
+    sent: bodies(sent)
+  }
+} catch (error) {
+  out.oneChange.foldersError = String(error && error.stack ? error.stack : error)
+}
+
 process.stdout.write(JSON.stringify(out))

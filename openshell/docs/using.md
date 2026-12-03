@@ -108,6 +108,10 @@ The agent can also ask for a folder during a chat. See [Approval cards](cards.md
 A destination you add on the page is open for Hermes's interpreter.
 A site you allow from a card is open for any program in the sandbox.
 
+The page sends each change by itself: one folder or destination to add or to remove, one access,
+or the internet setting. A dialog that was open while the list changed in another window changes
+only what it names. An entry that was removed there stays removed.
+
 **Internet access** reads **Blocked**. OpenShell has no rule for the whole internet, so each
 site is added as a destination.
 

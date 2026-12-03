@@ -45,6 +45,7 @@ import os
 import re
 import secrets
 import socket
+import threading
 from pathlib import Path
 
 from .layout import LayoutError, ProfileLayout, validate_folder
@@ -177,6 +178,22 @@ def _saved_rule(rule: dict) -> dict:
 
 # -- edits from the settings page (validated here, on the host, whatever the client checked) ---------
 
+# One writer at a time in this process reads the saved spec, changes it and saves it, so an edit is applied to
+# the lists the file holds at that moment and never to a copy read before another edit was saved.
+_SPEC_WRITES = threading.RLock()
+_CHANGES = ("add", "remove", "set")
+ONE_FOLDER_CHANGE = ('Expected one change: {"add": {"path": ..., "access": ...}}, {"remove": {"path": ...}} or '
+                     '{"set": {"path": ..., "access": ...}}.')
+ONE_NETWORK_CHANGE = 'Expected one change: {"add": {...}}, {"remove": {...}} or {"set": {"egress": ...}}.'
+SHOWN_CHARS = 80  # the most of a client's own text a refusal repeats
+MAX_PROGRAM = 4096  # the longest path a destination's program has (as a folder path, layout.PATH_CHARS)
+
+
+def _shown(text: str) -> str:
+    """A client's text as a refusal repeats it: cut after ``SHOWN_CHARS``, so the sentence stays one."""
+    return text if len(text) <= SHOWN_CHARS else text[:SHOWN_CHARS] + "..."
+
+
 def folders_from_body(body, layout: ProfileLayout) -> list[dict]:
     """``{"folders": [{"path", "access"}, ...]}`` -> the validated, normalized folder list."""
     entries = body.get("folders") if isinstance(body, dict) else None
@@ -222,15 +239,17 @@ def allow_entry(entry, *, host_loopback: str = "unknown", rules=("cidr",)) -> di
         rule = {"host": _hostname(str(entry["host"])), "port": port}
         binary = str(entry.get("binary") or "").strip()
         if binary:
+            if len(binary) > MAX_PROGRAM:
+                raise LayoutError("The program's path is too long.")
             if not binary.startswith("/") or any(c.isspace() for c in binary):
-                raise LayoutError(f"A program must be a full path inside the sandbox: {binary}")
+                raise LayoutError(f"A program must be a full path inside the sandbox: {_shown(binary)}")
             rule["binary"] = binary
         return rule
     raw = str(entry.get("cidr") or "").strip()
     try:
         network = ipaddress.ip_network(raw, strict=False)
     except ValueError:
-        raise LayoutError(f"Not an IP address or CIDR block: {raw or '(empty)'}") from None
+        raise LayoutError(f"Not an IP address or CIDR block: {_shown(raw) or '(empty)'}") from None
     if host_loopback == "open" and network.is_loopback:
         raise LayoutError("Loopback is always reachable from this sandbox, on every port.")
     if host_loopback == "closed" and (network.is_loopback or network.is_link_local):
@@ -252,12 +271,17 @@ def _loopback_name(raw: str, host_loopback: str) -> None:
                           "host.openshell.internal.")
 
 
+def _port_number(port):
+    """A port given as text, as a number: at most five ASCII digits. Anything else is returned as it is."""
+    if isinstance(port, str) and len(port.strip()) <= 5 and port.strip().isascii() and port.strip().isdigit():
+        return int(port.strip())
+    return port
+
+
 def _port(entry: dict) -> int:
-    port = entry.get("port")
-    if isinstance(port, str) and port.strip().isdigit():
-        port = int(port.strip())
+    port = _port_number(entry.get("port"))
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise LayoutError(f"Port must be a number from 1 to 65535, not {entry.get('port')!r}.")
+        raise LayoutError(f"Port must be a number from 1 to 65535, not {_shown(repr(entry.get('port')))}.")
     return port
 
 
@@ -273,7 +297,7 @@ def _hostname(raw: str) -> str:
         raise LayoutError(f"Enter an IP address as an address rule, not a website: {host}")
     labels = host.split(".")
     if not host or len(host) > MAX_HOST or len(labels) < 2:
-        raise LayoutError(f"Not a website hostname: {raw.strip() or '(empty)'}")
+        raise LayoutError(f"Not a website hostname: {_shown(raw.strip()) or '(empty)'}")
     first, rest = labels[0], labels[1:]
     if first in ("*", "**"):
         if len(rest) < 2:
@@ -329,14 +353,141 @@ def network_from_body(body, *, host_loopback: str = "unknown", rules=("cidr",), 
     return out
 
 
+def _one_change(body, expected: str) -> tuple[str, dict]:
+    """``{"add" | "remove" | "set": {...}}`` -> ``(kind, entry)``: a request names the one change it makes."""
+    if not isinstance(body, dict) or len(body) != 1:
+        raise LayoutError(expected)
+    (kind, entry), = body.items()
+    if kind not in _CHANGES or not isinstance(entry, dict):
+        raise LayoutError(expected)
+    return kind, entry
+
+
+def _path_key(path: str) -> str:
+    """What tells one listed folder from another: its path as text, folded as this system folds names."""
+    return os.path.normcase(os.path.normpath(path))
+
+
+def changed_folders(folders: list[dict], body, layout: ProfileLayout) -> list[dict]:
+    """The folder list *folders* with the one change *body* names: ``{"add": {"path", "access"}}``,
+    ``{"remove": {"path"}}`` or ``{"set": {"path", "access"}}``. A body that holds the whole list
+    (``folders_from_body``) replaces the list.
+
+    Only the folder the body names is checked and changed; every other entry stays as it is saved. Adding a
+    folder that is listed sets its access and adds no second entry. Removing names the path as the list shows it
+    and checks nothing, so a folder that is gone from the disk can be taken out; one that is not listed is
+    already out. Setting the access of a folder that is not listed is refused."""
+    from .layout import PATH_CHARS
+
+    if isinstance(body, dict) and not any(kind in body for kind in _CHANGES):
+        return folders_from_body(body, layout)
+    kind, entry = _one_change(body, ONE_FOLDER_CHANGE)
+    out = [dict(folder) for folder in folders]
+    if kind == "remove":
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise LayoutError("Each folder needs a path.")
+        if len(path) > PATH_CHARS:
+            raise LayoutError("The path is too long.")
+        gone = _path_key(path.strip())
+        return [folder for folder in out if _path_key(str(folder["path"])) != gone]
+    folder = folder_from_entry(entry, layout)
+    keys = {_path_key(folder["path"]), _path_key(entry["path"].strip())}
+    listed = [n for n, known in enumerate(out) if _path_key(str(known["path"])) in keys]
+    if not listed:
+        if kind == "set":
+            raise LayoutError(f"Not in the folder list: {folder['path']}")
+        if len(out) >= MAX_FOLDERS:
+            raise LayoutError(f"At most {MAX_FOLDERS} folders.")
+        return out + [folder]
+    for n in listed:
+        out[n] = {**out[n], "access": folder["access"]}
+    return out
+
+
+def _destination_key(entry: dict) -> tuple:
+    """What tells one allowed destination from another: its host or address block, its port and, when it is for
+    one program, that program. Only a port that is no number is refused, so a destination saved by hand that
+    ``allow_entry`` refuses can still be named and removed."""
+    port = _port_number(entry.get("port"))
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise LayoutError("Each destination needs an address and a port.")
+    host = str(entry.get("host") or "").strip().lower().rstrip(".")
+    if host:
+        return "host", host, port, str(entry.get("binary") or "").strip()
+    raw = str(entry.get("cidr") or "").strip()
+    try:
+        raw = str(ipaddress.ip_network(raw, strict=False))
+    except ValueError:
+        pass
+    return "cidr", raw, port, ""
+
+
+def changed_network(network: dict, body, *, host_loopback: str = "unknown", rules=("cidr",),
+                    allow_all: bool = True) -> dict:
+    """The saved network policy *network* with the one change *body* names: ``{"add": {destination}}``,
+    ``{"remove": {destination}}`` or ``{"set": {"egress": "deny" | "allow"}}``. A body that holds the internet
+    setting and the whole list (``network_from_body``) replaces both.
+
+    Only what the body names changes: the other destinations, the internet setting and the rules saved from chat
+    cards (``approved``) stay as they are saved. A destination to add is checked as ``allow_entry`` checks it and
+    is not added a second time. One to remove is named by its host or address block, its port and its program;
+    one that is not listed is already out."""
+    if isinstance(body, dict) and not any(kind in body for kind in _CHANGES):
+        return network_from_body(body, host_loopback=host_loopback, rules=rules, allow_all=allow_all,
+                                 approved=network.get("approved"))
+    kind, entry = _one_change(body, ONE_NETWORK_CHANGE)
+    allow = [dict(rule) for rule in network.get("allow") or []]
+    out = {**network, "allow": allow}
+    if kind == "set":
+        egress = entry.get("egress")
+        egress = egress.lower() if isinstance(egress, str) else ""
+        if egress not in _EGRESS:
+            raise LayoutError("Internet access must be deny or allow.")
+        if egress == "allow" and not allow_all:
+            raise LayoutError(NO_ALL_INTERNET)
+        out["egress"] = egress
+    elif kind == "add":
+        rule = allow_entry(entry, host_loopback=host_loopback, rules=rules)
+        if rule not in allow:
+            if len(allow) >= MAX_ALLOWS:
+                raise LayoutError(f"At most {MAX_ALLOWS} destinations.")
+            allow.append(rule)
+    else:
+        gone = _destination_key(entry)
+        out["allow"] = [rule for rule in allow if _destination_key(rule) != gone]
+    return out
+
+
+def edit_spec(layout: ProfileLayout, change) -> dict:
+    """Re-read the saved spec, replace the keys ``change(spec)`` returns and save it atomically, one writer at a
+    time in this process; returns the new spec as the file holds it, read back: what a route answers with and
+    what a launcher keeps in memory is what the next start reads."""
+    with _SPEC_WRITES:
+        spec = load_spec(layout)
+        spec.update(change(spec))
+        network_policy(spec)
+        save_spec(layout, spec)
+        return load_spec(layout)
+
+
 def update_spec(layout: ProfileLayout, **changes) -> dict:
-    """Re-read the saved spec, apply *changes* and save it atomically; returns the new spec as the file holds
-    it, read back: what a route answers with and what a launcher keeps in memory is what the next start reads."""
-    spec = load_spec(layout)
-    spec.update(changes)
-    network_policy(spec)
-    save_spec(layout, spec)
-    return load_spec(layout)
+    """``edit_spec`` with the new values in hand: *changes* replace what the saved spec holds under their keys."""
+    return edit_spec(layout, lambda spec: changes)
+
+
+def edit_folders(layout: ProfileLayout, body) -> dict:
+    """One folder change from the settings page, applied to the folder list the saved spec holds at this moment
+    (``changed_folders``). Both routers answer a ``PUT folders`` with this."""
+    return edit_spec(layout, lambda spec: {"folders": changed_folders(spec.get("folders") or [], body, layout)})
+
+
+def edit_network(layout: ProfileLayout, body, *, host_loopback: str = "unknown", rules=("cidr",),
+                 allow_all: bool = True) -> dict:
+    """One network change from the settings page, applied to the policy the saved spec holds at this moment
+    (``changed_network``). Both routers answer a ``PUT network`` with this."""
+    return edit_spec(layout, lambda spec: {"network": changed_network(
+        network_policy(spec), body, host_loopback=host_loopback, rules=rules, allow_all=allow_all)})
 
 
 # -- the stored sandbox configuration: an OpenShell sandbox policy -------------------------------------

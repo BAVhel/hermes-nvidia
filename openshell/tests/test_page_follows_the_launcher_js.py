@@ -51,11 +51,9 @@ def test_a_change_the_launcher_made_is_read_again_with_the_status_that_shows_it(
 
 def test_a_network_edit_never_sends_the_saved_approvals_back(run):  # noqa: F811
     removed, added, internet = _follows(run)["networkEdits"]
-    assert removed == {"path": "/network", "method": "PUT", "body": {"egress": "deny", "allow": []}}
-    assert added == {"path": "/network", "method": "PUT", "body": {
-        "egress": "deny", "allow": [{"host": "postman-echo.com", "port": 443}, {"host": "example.org", "port": 443}]}}
-    assert internet == {"path": "/network", "method": "PUT", "body": {
-        "egress": "allow", "allow": [{"host": "postman-echo.com", "port": 443}]}}
+    assert removed == {"path": "/network", "method": "PUT", "body": {"remove": {"host": "postman-echo.com", "port": 443}}}
+    assert added == {"path": "/network", "method": "PUT", "body": {"add": {"host": "example.org", "port": 443}}}
+    assert internet == {"path": "/network", "method": "PUT", "body": {"set": {"egress": "allow"}}}
 
 
 def test_the_restart_bar_is_for_a_restart_the_user_has_to_make(run):  # noqa: F811

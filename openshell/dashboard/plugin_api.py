@@ -189,8 +189,9 @@ def move_provider_keys(body: Any = Body(None)):
 
 @router.put("/folders")
 def put_folders(body: Any = Body(None)) -> dict:
+    """One folder change (``spec.changed_folders``), applied to the list the saved spec holds."""
     layout = _profile()
-    _edit(layout, lambda: {"folders": _spec.folders_from_body(body, layout)})
+    _edit(lambda: _spec.edit_folders(layout, body))
     return _config(layout)
 
 
@@ -215,19 +216,19 @@ def check_destination(body: Any = Body(None)) -> dict:
 
 @router.put("/network")
 def put_network(body: Any = Body(None)) -> dict:
+    """One network change (``spec.changed_network``), applied to the policy the saved spec holds."""
     layout = _profile()
-    spec = _spec.load_spec(layout)
-    caps = _capabilities(spec)
-    approved = _spec.network_policy(spec).get("approved")
-    _edit(layout, lambda: {"network": _spec.network_from_body(
-        body, host_loopback=caps["host_loopback"], rules=tuple(caps.get("network_rules", ("cidr",))),
-        allow_all=caps.get("egress_allow_all", True), approved=approved)})
+    caps = _capabilities(_spec.load_spec(layout))
+    _edit(lambda: _spec.edit_network(
+        layout, body, host_loopback=caps["host_loopback"], rules=tuple(caps.get("network_rules", ("cidr",))),
+        allow_all=caps.get("egress_allow_all", True)))
     return _config(layout)
 
 
-def _edit(layout, changes_for) -> None:
+def _edit(edit) -> None:
+    """Run one edit of the saved spec; what it refuses is the route's 422, with its sentence."""
     try:
-        _spec.update_spec(layout, **changes_for())
+        edit()
     except _layout.LayoutError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
@@ -258,7 +259,7 @@ def remove_grant(body: Any = Body(None)) -> dict:
     if approved is None:
         raise HTTPException(status_code=404, detail="No such grant.")
     new = {**net, "approved": approved} if approved else {k: v for k, v in net.items() if k != "approved"}
-    _edit(layout, lambda: {"network": new})
+    _edit(lambda: _spec.update_spec(layout, network=new))
     _view.forget_providers(layout)  # a sign-in's row says where it is used: one address fewer now
     return grants()
 

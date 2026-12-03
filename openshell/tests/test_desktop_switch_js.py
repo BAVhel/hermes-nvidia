@@ -140,7 +140,7 @@ def test_the_usage_data_destination_is_listed_first_with_its_reason_and_no_remov
 
 
 def test_an_edit_of_the_users_destinations_never_sends_the_built_in_one(run):
-    assert run["builtin"]["edit"] == [["/network", "PUT", {"egress": "deny", "allow": []}]]
+    assert run["builtin"]["edit"] == [["/network", "PUT", {"remove": {"host": "pypi.org", "port": 443}}]]
 
 
 def test_without_shared_usage_data_the_list_is_the_users_own(run):

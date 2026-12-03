@@ -83,7 +83,7 @@ def _internet(run):  # noqa: F811
 
 
 def _edit(egress):
-    return {"path": "/network", "method": "PUT", "body": {"egress": egress, "allow": [{"host": "pypi.org", "port": 443}]}}
+    return {"path": "/network", "method": "PUT", "body": {"set": {"egress": egress}}}
 
 
 def test_a_sandbox_without_a_rule_for_all_internet_access_offers_no_such_choice(run):  # noqa: F811

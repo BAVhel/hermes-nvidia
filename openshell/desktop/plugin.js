@@ -1977,10 +1977,12 @@ function FoldersSection({ config, status, send, sendQuietly, pending, ask }) {
   const applied = status.applied ? new Set(status.applied.folders.map(folderKey)) : null
   const folders = config.folders
 
-  const put = next => ['/folders', 'PUT', { folders: next.map(({ path, access }) => ({ path, access })) }]
+  // An edit names the one change it makes, and the host applies it to the list it holds at that moment: a dialog
+  // that stayed open while another window changed the list changes only the folder it names.
+  const put = change => ['/folders', 'PUT', change]
 
   const setAccess = (folder, access) => {
-    const next = folders.map(f => (f.path === folder.path ? { ...f, access } : f))
+    const change = { set: { path: folder.path, access } }
 
     if (access === 'rw') {
       ask({
@@ -1989,14 +1991,14 @@ function FoldersSection({ config, status, send, sendQuietly, pending, ask }) {
         body: T.grantRw,
         target: folder.path,
         confirmLabel: T.writeConfirm,
-        run: () => send(...put(next))
+        run: () => send(...put(change))
       })
     } else {
-      sendQuietly(...put(next))
+      sendQuietly(...put(change))
     }
   }
 
-  const remove = folder => sendQuietly(...put(folders.filter(f => f.path !== folder.path)))
+  const remove = folder => sendQuietly(...put({ remove: { path: folder.path } }))
 
   const rows = [
     h(Row, {
@@ -2031,7 +2033,7 @@ function FoldersSection({ config, status, send, sendQuietly, pending, ask }) {
         body: entry.access === 'rw' ? T.grantRw : T.grantRo,
         target: entry.path,
         confirmLabel: T.grantConfirm,
-        run: () => send(...put([...folders, entry]))
+        run: () => send(...put({ add: { path: entry.path, access: entry.access } }))
       })
     })
 
@@ -2070,9 +2072,16 @@ function NetworkSection({ config, status, send, sendQuietly, pending, ask }) {
   const network = config.network
   const applied = status.applied?.network
   const appliedRules = applied ? new Set(applied.allow.map(ruleKey)) : null
-  // An edit sends the internet setting and the destinations. What chat cards saved (network.approved) stays as it
-  // is on the host and is never sent back.
-  const put = next => ['/network', 'PUT', { egress: next.egress, allow: next.allow }]
+  // An edit names the one change it makes: a destination to add, one to remove, or the internet setting. The host
+  // applies it to the list it holds at that moment, so a dialog that stayed open while another window changed the
+  // list changes only what it names. What chat cards saved (network.approved) stays as it is on the host.
+  const put = change => ['/network', 'PUT', change]
+  // A destination as a request names it: its host or address block, its port and, for one program, that program.
+  const named = rule => ({
+    ...(rule.host ? { host: rule.host } : { cidr: rule.cidr }),
+    port: rule.port,
+    ...(rule.binary ? { binary: rule.binary } : {})
+  })
   // All of the internet is a choice only where the sandbox's driver has a rule for it (capabilities.egress_allow_all;
   // a driver that does not say has one). Elsewhere the row says Blocked with nothing to choose.
   const allInternet = config.capabilities?.egress_allow_all !== false
@@ -2092,10 +2101,10 @@ function NetworkSection({ config, status, send, sendQuietly, pending, ask }) {
         title: T.internetTitle,
         body: T.internetBody,
         confirmLabel: T.allow,
-        run: () => send(...put({ ...network, egress }))
+        run: () => send(...put({ set: { egress } }))
       })
     } else {
-      sendQuietly(...put({ ...network, egress }))
+      sendQuietly(...put({ set: { egress } }))
     }
   }
 
@@ -2174,7 +2183,7 @@ function NetworkSection({ config, status, send, sendQuietly, pending, ask }) {
     )
   ]
 
-  const remove = rule => sendQuietly(...put({ ...network, allow: network.allow.filter(r => ruleKey(r) !== ruleKey(rule)) }))
+  const remove = rule => sendQuietly(...put({ remove: named(rule) }))
 
   const add = () =>
     ask({
@@ -2184,7 +2193,7 @@ function NetworkSection({ config, status, send, sendQuietly, pending, ask }) {
         title: T.destinationTitle,
         target: `${ruleTarget(rule)} · ${T.portLabel(rule.port)}`,
         confirmLabel: T.allow,
-        run: () => send(...put({ ...network, allow: [...network.allow, rule] }))
+        run: () => send(...put({ add: named(rule) }))
       })
     })
 
@@ -3059,6 +3068,7 @@ export const __test__ = {
   hostProblem,
   KeptLine,
   NetworkSection,
+  FoldersSection,
   Row,
   recheckHost,
   reviewView,
