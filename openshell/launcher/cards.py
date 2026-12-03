@@ -2100,7 +2100,7 @@ class Cards:
     def _record_grant(self, card: dict, scope: str) -> None:
         """An Allow / Always allow, in the state every launch and policy update is built from: Allow in the
         grants (``Supervisor.temporary``), Always allow in spec.yaml. The apply loop puts it in force."""
-        from .spec import load_spec, network_policy, update_spec
+        from .spec import edit_spec, network_policy
 
         sup = self._sup
         entry = {"card": card, "scope": scope, "answered_at": self._clock()}
@@ -2118,11 +2118,15 @@ class Cards:
             for pid in card.get("proposal_ids") or []:
                 self._chunks.setdefault(pid, {})["decided"] = "approved"
             if scope == "always":
-                spec = load_spec(self._layout)
-                net = network_policy(spec)
-                approved = dict(net.get("approved") or {})
-                approved[rule["name"]] = _merge_rule(approved.get(rule["name"]), rule)
-                sup.set_spec(update_spec(self._layout, network={**net, "approved": approved}))
+                def approve(spec: dict) -> dict:
+                    # Only this rule changes, in the rules the file holds at the moment of the write: the
+                    # destinations, the internet setting and the other rules stay as another writer saved them.
+                    net = network_policy(spec)
+                    approved = dict(net.get("approved") or {})
+                    approved[rule["name"]] = _merge_rule(approved.get(rule["name"]), rule)
+                    return {"network": {**net, "approved": approved}}
+
+                sup.set_spec(edit_spec(self._layout, approve))
             else:
                 self.grants = [g for g in self.grants if not (g["kind"] == "network" and g["host"] == card["host"])]
                 self.grants.append({"kind": "network", "scope": "allow", "host": card["host"], "ports": sorted(ports),
@@ -2152,13 +2156,17 @@ class Cards:
         else:
             folder = {"path": card["path"], "access": "rw" if card.get("access") == "read_write" else "ro"}
             if scope == "always":
-                spec = load_spec(self._layout)
-                same = [f for f in spec.get("folders") or [] if dir_key(f["path"]) == dir_key(folder["path"])]
-                if same and str(same[0].get("access")) == "rw":
-                    folder["access"] = "rw"
-                entry["spec_folders_before"] = spec.get("folders") or []
-                folders = [f for f in spec.get("folders") or [] if dir_key(f["path"]) != dir_key(folder["path"])]
-                sup.set_spec(update_spec(self._layout, folders=folders + [folder]))
+                def add(spec: dict) -> dict:
+                    # Only this folder changes, in the list the file holds at the moment of the write: the other
+                    # folders stay as another writer saved them.
+                    listed = spec.get("folders") or []
+                    same = [f for f in listed if dir_key(f["path"]) == dir_key(folder["path"])]
+                    if same and str(same[0].get("access")) == "rw":
+                        folder["access"] = "rw"
+                    entry["spec_folders_before"] = listed
+                    return {"folders": [f for f in listed if dir_key(f["path"]) != dir_key(folder["path"])] + [folder]}
+
+                sup.set_spec(edit_spec(self._layout, add))
             else:
                 self.grants.append({"kind": "access", "scope": "allow", "path": card["path"],
                                     "access": card.get("access"), "chat": card["chat"], "applied_at": None,
@@ -3638,7 +3646,7 @@ class Cards:
                 self._pause_settled(entry["card"])
 
     async def _grants_failed(self, batch: list[dict], error: str) -> None:
-        from .spec import load_spec, network_policy, update_spec
+        from .spec import edit_spec, network_policy
 
         for entry in batch:
             card = entry.get("card")
@@ -3647,11 +3655,14 @@ class Cards:
             if entry["scope"] == "allow":
                 self.grants = [g for g in self.grants if not (g["kind"] == "network" and g["host"] == card["host"])]
             else:
-                spec = load_spec(self._layout)
-                net = network_policy(spec)
-                approved = {k: v for k, v in (net.get("approved") or {}).items() if k != entry["rule"]["name"]}
-                new = {**net, "approved": approved} if approved else {k: v for k, v in net.items() if k != "approved"}
-                self._sup.set_spec(update_spec(self._layout, network=new))
+                def take_back(spec: dict, name: str = entry["rule"]["name"]) -> dict:
+                    # Only this rule is taken out, of the rules the file holds at the moment of the write.
+                    net = network_policy(spec)
+                    approved = {k: v for k, v in (net.get("approved") or {}).items() if k != name}
+                    return {"network": {**net, "approved": approved} if approved
+                            else {k: v for k, v in net.items() if k != "approved"}}
+
+                self._sup.set_spec(edit_spec(self._layout, take_back))
             self._history("grant failed", card, scope=entry["scope"], error=error)
             self._target_for(card, status="failed", error=error)
             if (not self._hook_waiting(net_key(card["host"])) or self._pausing(card["chat"])) and (
@@ -3778,7 +3789,7 @@ class Cards:
     async def remove_grant(self, gid: str) -> tuple[int, str]:
         """Remove one grant the page lists. Network: one policy update (at once where the reload keeps
         streams, else when the sandbox is idle). Folders: one restart when the sandbox is idle."""
-        from .spec import load_spec, network_policy, update_spec
+        from .spec import edit_spec, network_policy
 
         kind, scope, target = (gid.split(":", 2) + ["", "", ""])[:3]
         # A tool category that has a credential bound for it in the running sandbox: taking the approval away
@@ -3794,13 +3805,22 @@ class Cards:
             self._sync_temporary()
             self._net_dirty = True
         elif kind == "network" and scope == "always":
-            spec = load_spec(self._layout)
-            net = network_policy(spec)
-            approved = without_grant(net.get("approved") or {}, target)
-            if approved is None:
+            class NoSuchGrant(Exception):
+                """The grant is not among the saved rules: the edit ends before anything is written."""
+
+            def without(spec: dict) -> dict:
+                # Only this grant is taken out, of the rules the file holds at the moment of the write.
+                net = network_policy(spec)
+                approved = without_grant(net.get("approved") or {}, target)
+                if approved is None:
+                    raise NoSuchGrant
+                return {"network": {**net, "approved": approved} if approved
+                        else {k: v for k, v in net.items() if k != "approved"}}
+
+            try:
+                self._sup.set_spec(await asyncio.to_thread(edit_spec, self._layout, without))
+            except NoSuchGrant:
                 return 404, "No such grant."
-            new = {**net, "approved": approved} if approved else {k: v for k, v in net.items() if k != "approved"}
-            self._sup.set_spec(await asyncio.to_thread(update_spec, self._layout, network=new))
             self._net_dirty = True
         elif kind == "folder" and scope == "allow":
             match = [g for g in self.grants if g["kind"] == "access" and dir_key(g["path"]) == dir_key(target)]
