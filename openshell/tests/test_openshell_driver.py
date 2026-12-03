@@ -496,9 +496,9 @@ def test_network_edits_apply_live_and_revisions_roll_back(tmp_path, monkeypatch)
         await sup.start()
         try:
             put = routes.match("PUT", "/api/plugins/openshell/network")
-            for bad in ({"egress": "allow", "allow": []}, {"egress": "deny", "allow": [{"cidr": "127.0.0.1", "port": 1}]}):
+            for bad in ({"set": {"egress": "allow"}}, {"add": {"cidr": "127.0.0.1", "port": 1}}):
                 assert (await put(_req(), json.dumps(bad).encode()))[0] == 422
-            status, cfg, _ = await put(_req(), json.dumps({"egress": "deny", "allow": [{"host": "api.github.com", "port": 443}]}).encode())
+            status, cfg, _ = await put(_req(), json.dumps({"add": {"host": "api.github.com", "port": 443}}).encode())
             assert status == 200 and not cfg["restart_required"]
             (_, _, policy, ann), = [c for c in api.calls if c[0] == "update"]
             assert OD.rule_name("site", "api.github.com", 443) in policy["network_policies"] and ann == {"hermes.change": "network"}

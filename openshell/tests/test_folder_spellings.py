@@ -237,7 +237,7 @@ def test_the_settings_page_refuses_the_launchers_folder_under_another_spelling(p
     before = place.layout.spec_path.read_bytes()
     watch.shares().start()
     for access in ("ro", "rw"):
-        status, payload, _ = _call(routes, "PUT", "folders", {"folders": [{"path": raw, "access": access}]})
+        status, payload, _ = _call(routes, "PUT", "folders", {"add": {"path": raw, "access": access}})
         assert status == 422 and "drive of this computer" in payload["detail"], payload
         status, payload, _ = _call(routes, "POST", "folders/check", {"path": raw, "access": access})
         assert status == 422, payload

@@ -283,8 +283,8 @@ def _ordinary_session(lay, routes, sup, tmp_path):
     # a website rule and a folder grant written through the launcher (what an Allow on a card saves)
     shared = tmp_path / "shared"
     shared.mkdir()
-    assert SR._call(routes, "PUT", "network", {"egress": "deny", "allow": [{"cidr": "203.0.113.7", "port": 443}]})[0] == 200
-    assert SR._call(routes, "PUT", "folders", {"folders": [{"path": str(shared), "access": "ro"}]})[0] == 200
+    assert SR._call(routes, "PUT", "network", {"add": {"cidr": "203.0.113.7", "port": 443}})[0] == 200
+    assert SR._call(routes, "PUT", "folders", {"add": {"path": str(shared), "access": "ro"}})[0] == 200
     # a plugin update on this computer while the sandbox is on
     put(home / PLUGIN / "__init__.py", "X = 2  # updated\n")
     put(home / PLUGIN / "README.md", "updated\n")

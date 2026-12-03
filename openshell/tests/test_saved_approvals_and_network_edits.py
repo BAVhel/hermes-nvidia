@@ -3,8 +3,8 @@ host_routes.py, supervisor.py, activity.py).
 
 * A tool category saved with "Always allow" is listed under "Allowed from chat" while the sandbox is off, and can
   be removed there: nothing runs, so nothing restarts.
-* A network edit beside a saved approval works: the page sends the internet setting and the destinations, and a
-  body that hands the approvals back as the config answer gave them is taken by their names.
+* A network edit beside a saved approval works: the page names the one change it makes, and the approvals stay
+  as the file holds them. The config answer handed back whole names no single change and is refused.
 * A host a sign-in is still bound to while its approval is on the way out is named for what opened it.
 * The Activity row a removal leaves is named as the category is everywhere else.
 """
@@ -126,8 +126,7 @@ def test_the_body_the_config_answer_gave_back_is_taken_by_the_names_of_its_appro
         network_from_body({"egress": "deny", "allow": [], "approved": "all"}, approved=saved)
 
 
-@pytest.mark.parametrize("hands_back", [False, True], ids=["the page's edit", "the config answer handed back"])
-def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_on(tmp_path, fake_home, hands_back):  # noqa: F811
+def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_on(tmp_path, fake_home):  # noqa: F811
     layout = _layout(tmp_path)
     sup = _supervisor(tmp_path, layout)
     _save(layout, WIKI, allow=[POSTMAN])
@@ -135,33 +134,34 @@ def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_on(tmp
     routes = HostRoutes(sup, lambda: None)
     status, config, _ = _call(routes, "GET", "config")
     assert status == 200 and config["network"]["allow"] == [POSTMAN] and WIKI["name"] in config["network"]["approved"]
-    body = lambda allow: ({**config["network"], "allow": allow} if hands_back  # noqa: E731
-                          else {"egress": config["network"]["egress"], "allow": allow})
-    status, after, _ = _call(routes, "PUT", "network", body([]))
+    status, after, _ = _call(routes, "PUT", "network", {"remove": POSTMAN})
     assert status == 200, after
     assert after["network"]["allow"] == [] and after["network"]["approved"] == {WIKI["name"]: WIKI}
     added = {"cidr": "203.0.113.0/24", "port": 443}  # (the test's driver filters by address)
-    status, after, _ = _call(routes, "PUT", "network", body([added]))
+    status, after, _ = _call(routes, "PUT", "network", {"add": added})
     assert status == 200, after
     assert after["network"]["allow"] == [added]
     assert network_policy(load_spec(layout))["approved"] == {WIKI["name"]: WIKI}
+    status, refused, _ = _call(routes, "PUT", "network", {**config["network"], "allow": []})  # the answer handed back
+    assert status == 422 and refused["detail"].startswith("Expected one change: ")
+    assert network_policy(load_spec(layout)) == {"egress": "deny", "allow": [added], "approved": {WIKI["name"]: WIKI}}
 
 
-@pytest.mark.parametrize("hands_back", [False, True], ids=["the page's edit", "the config answer handed back"])
-def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_off(fake_home, hands_back):  # noqa: F811
+def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_off(fake_home):  # noqa: F811
     client, layout = _client(), current_profile()
     _save(layout, WIKI, allow=[POSTMAN])
     try:
         config = client.get("/api/plugins/openshell/config").json()
         assert config["network"]["allow"] == [POSTMAN] and WIKI["name"] in config["network"]["approved"]
-        body = lambda allow: ({**config["network"], "allow": allow} if hands_back  # noqa: E731
-                              else {"egress": config["network"]["egress"], "allow": allow})
-        done = client.put("/api/plugins/openshell/network", json=body([]))
+        done = client.put("/api/plugins/openshell/network", json={"remove": POSTMAN})
         assert done.status_code == 200, done.text
         assert done.json()["network"]["allow"] == [] and done.json()["network"]["approved"] == {WIKI["name"]: WIKI}
-        done = client.put("/api/plugins/openshell/network", json=body([{"host": "example.org", "port": 443}]))
+        done = client.put("/api/plugins/openshell/network", json={"add": {"cidr": "203.0.113.0/24", "port": 443}})
         assert done.status_code == 200, done.text
         assert network_policy(load_spec(layout))["approved"] == {WIKI["name"]: WIKI}
+        refused = client.put("/api/plugins/openshell/network", json={**config["network"], "allow": []})
+        assert refused.status_code == 422 and refused.json()["detail"].startswith("Expected one change: ")
+        assert network_policy(load_spec(layout))["allow"] == [{"cidr": "203.0.113.0/24", "port": 443}]
     finally:
         _save(layout)
 

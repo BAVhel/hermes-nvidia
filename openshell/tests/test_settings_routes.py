@@ -129,11 +129,11 @@ def test_put_folders_refuses_broad_and_credential_folders_and_leaves_the_spec(tm
     for bad in (fake_home, drive_root, fake_home.parent, layout.root, layout.home, fake_home / ".ssh",
                 fake_home / "AppData" / "Roaming" / "Microsoft" / "Credentials", fake_home / "AppData",
                 tmp_path / "missing", "relative/dir"):
-        status, payload, _ = _call(routes, "PUT", "folders", {"folders": [{"path": str(bad), "access": "ro"}]})
+        status, payload, _ = _call(routes, "PUT", "folders", {"add": {"path": str(bad), "access": "ro"}})
         assert status == 422, (bad, payload)
         assert payload["detail"]
     assert layout.spec_path.read_bytes() == before
-    status, payload, _ = _call(routes, "PUT", "folders", {"folders": [{"path": str(fake_home / "x"), "access": "admin"}]})
+    status, payload, _ = _call(routes, "PUT", "folders", {"add": {"path": str(fake_home / "x"), "access": "admin"}})
     assert status == 422
 
 
@@ -155,14 +155,15 @@ def test_folder_and_destination_checks_answer_without_saving(tmp_path, fake_home
 def test_put_network_normalizes_rules_and_refuses_bad_ones(tmp_path, fake_home):
     layout = _layout(tmp_path)
     routes = HostRoutes(_supervisor(tmp_path, layout), lambda: None)
-    status, payload, _ = _call(routes, "PUT", "network", {"egress": "deny", "allow": [
-        {"cidr": "192.0.2.10", "port": 5999}, {"cidr": "10.1.2.7/24", "port": "443"}, {"cidr": "192.0.2.10/32", "port": 5999}]})
-    assert status == 200
+    for rule in ({"cidr": "192.0.2.10", "port": 5999}, {"cidr": "10.1.2.7/24", "port": "443"},
+                 {"cidr": "192.0.2.10/32", "port": 5999}):
+        status, payload, _ = _call(routes, "PUT", "network", {"add": rule})
+        assert status == 200
     want = {"egress": "deny", "allow": [{"cidr": "192.0.2.10/32", "port": 5999}, {"cidr": "10.1.2.0/24", "port": 443}]}
     assert payload["network"] == want and _saved_on_disk(layout)["network"] == want
-    for bad in ({"egress": "sometimes", "allow": []}, {"egress": "deny", "allow": [{"cidr": "example.com", "port": 443}]},
-                {"egress": "deny", "allow": [{"cidr": "10.0.0.1", "port": 0}]},
-                {"egress": "deny", "allow": [{"cidr": "10.0.0.1", "port": True}]}):
+    for bad in ({"set": {"egress": "sometimes"}}, {"add": {"cidr": "example.com", "port": 443}},
+                {"add": {"cidr": "10.0.0.1", "port": 0}}, {"add": {"cidr": "10.0.0.1", "port": True}},
+                {"egress": "deny", "allow": []}):
         status, _, _ = _call(routes, "PUT", "network", bad)
         assert status == 422, bad
     assert _saved_on_disk(layout)["network"] == want
@@ -175,7 +176,7 @@ def test_loopback_destinations_are_refused_where_every_loopback_port_is_reachabl
     for cidr in ("127.0.0.1", "127.0.0.0/8", "::1"):
         status, payload, _ = _call(routes, "POST", "network/check", {"cidr": cidr, "port": 5999})
         assert status == 422 and "Loopback" in payload["detail"], cidr
-        status, _, _ = _call(routes, "PUT", "network", {"egress": "deny", "allow": [{"cidr": cidr, "port": 5999}]})
+        status, _, _ = _call(routes, "PUT", "network", {"add": {"cidr": cidr, "port": 5999}})
         assert status == 422, cidr
     assert _saved_on_disk(layout)["network"] == {"egress": "deny", "allow": []}
 
@@ -196,8 +197,8 @@ def test_saved_edits_pend_until_restart_and_status_reports_both(tmp_path, fake_h
             assert st["applied"] == st["saved"]
             started = st["applied"]
 
-            status, cfg, _ = await routes.match("PUT", "/api/plugins/openshell/folders")(REQ, json.dumps({"folders": [
-                {"path": str(projects), "access": "rw"}, {"path": str(reference), "access": "ro"}]}).encode())
+            status, cfg, _ = await routes.match("PUT", "/api/plugins/openshell/folders")(REQ, json.dumps(
+                {"add": {"path": str(reference), "access": "ro"}}).encode())
             assert status == 200 and cfg["restart_required"]
             st = sup.status()
             assert st["pending"] == {"folders": True, "network": False, "keys": False}
@@ -205,11 +206,11 @@ def test_saved_edits_pend_until_restart_and_status_reports_both(tmp_path, fake_h
 
             # Putting the running policy back clears the pending flag: it is a diff, not a latch.
             await routes.match("PUT", "/api/plugins/openshell/folders")(REQ, json.dumps(
-                {"folders": [{"path": str(projects), "access": "rw"}]}).encode())
+                {"remove": {"path": str(reference.resolve())}}).encode())
             assert not sup.status()["restart_required"]
 
             await routes.match("PUT", "/api/plugins/openshell/network")(REQ, json.dumps(
-                {"egress": "deny", "allow": [{"cidr": "192.0.2.10", "port": 5999}]}).encode())
+                {"add": {"cidr": "192.0.2.10", "port": 5999}}).encode())
             assert sup.status()["pending"]["network"]
 
             status, st, _ = await routes.match("POST", "/api/plugins/openshell/restart")(REQ, b"")
@@ -293,12 +294,12 @@ def test_dashboard_router_serves_the_saved_spec_for_an_unsandboxed_profile(fake_
     client = TestClient(app)
     st = client.get("/api/plugins/openshell/status").json()
     assert st["sandboxed"] is False and st["state"] == "off" and st["applied"] is None
-    assert client.put("/api/plugins/openshell/folders", json={"folders": [{"path": str(fake_home), "access": "ro"}]}).status_code == 422
-    ok = client.put("/api/plugins/openshell/folders", json={"folders": [{"path": str(fake_home / "reference"), "access": "ro"}]})
+    assert client.put("/api/plugins/openshell/folders", json={"add": {"path": str(fake_home), "access": "ro"}}).status_code == 422
+    ok = client.put("/api/plugins/openshell/folders", json={"add": {"path": str(fake_home / "reference"), "access": "ro"}})
     assert ok.status_code == 200 and ok.json()["folders"][0]["access"] == "ro" and not ok.json()["sandboxed"]
     saved = get_default_hermes_root() / "openshell" / st["profile"] / "spec.yaml"
     assert "reference" in saved.read_text(encoding="utf-8")
-    net = client.put("/api/plugins/openshell/network", json={"egress": "allow", "allow": []})
+    net = client.put("/api/plugins/openshell/network", json={"set": {"egress": "allow"}})
     if st["capabilities"].get("egress_allow_all", True):
         assert net.status_code == 200 and net.json()["network"]["egress"] == "allow"
     else:  # OpenShell drivers have no all-internet egress: refused, never saved as a limit nobody enforces

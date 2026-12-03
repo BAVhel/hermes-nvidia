@@ -199,8 +199,8 @@ def test_linux_the_rule_follows_the_answer_at_every_network_update_and_is_never_
     get = routes.match("GET", "/api/plugins/openshell/config")
     rollback = routes.match("POST", "/api/plugins/openshell/policy/rollback")
 
-    async def edit(allow):
-        status, payload, _ = await put(LD._req(), json.dumps({"egress": "deny", "allow": allow}).encode())
+    async def edit(change):
+        status, payload, _ = await put(LD._req(), json.dumps(change).encode())
         assert status == 200
         return payload
 
@@ -212,13 +212,13 @@ def test_linux_the_rule_follows_the_answer_at_every_network_update_and_is_never_
         try:
             assert RULE not in _linux_policies(api) and (await get(LD._req(), b""))[1]["builtin"] == []
             answers(layout.home, **ON)  # the user says yes while the sandbox runs
-            payload = await edit([{"host": "pypi.org", "port": 443}])
+            payload = await edit({"add": {"host": "pypi.org", "port": 443}})
             assert set(_linux_policies(api)) == {SITE, RULE}
             assert payload["builtin"] == [ROW] and payload["network"]["allow"] == [{"host": "pypi.org", "port": 443}]
             assert sup.status()["applied"]["network"]["allow"] == [{"host": "pypi.org", "port": 443}]
             assert not sup.status()["restart_required"] and not sup.status()["pending"]["network"]
             # the user removes every destination of their own: the built-in one stays, and is in no saved spec
-            await edit([])
+            await edit({"remove": {"host": "pypi.org", "port": 443}})
             assert set(_linux_policies(api)) == {RULE} and HOST not in saved() and RULE not in saved()
             # read back from the gateway it is neither a destination nor a grant
             assert sup.driver.current_network() == {"egress": "deny", "allow": []}
@@ -234,7 +234,7 @@ def test_linux_the_rule_follows_the_answer_at_every_network_update_and_is_never_
             assert status == 200 and set(_linux_policies(api)) == {RULE} and HOST not in saved()
             # sharing turned off: the next update leaves it out, and a restored revision that held it does not bring it back
             answers(layout.home, enabled=False, send=False)
-            await edit([{"host": "pypi.org", "port": 443}])
+            await edit({"add": {"host": "pypi.org", "port": 443}})
             assert set(_linux_policies(api)) == {SITE} and sup.driver.usage_data_open is False
             with_rule = next(r["version"] for r in api.revisions["hermes-work"] if RULE in r["policy"]["network_policies"])
             status, payload, _ = await rollback(LD._req(), json.dumps({"version": with_rule}).encode())

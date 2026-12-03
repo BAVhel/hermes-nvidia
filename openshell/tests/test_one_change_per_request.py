@@ -166,6 +166,21 @@ def test_read_and_write_confirmed_late_changes_the_one_folder(router, fake_home)
     assert _by_path(_saved(router)["folders"]) == want
 
 
+def test_the_whole_list_an_open_dialog_built_is_refused_and_brings_nothing_back(router, fake_home):  # noqa: F811
+    kept, removed, named = _dirs(fake_home, "kept", "removed", "named")
+    ro = lambda *paths: [{"path": p, "access": "ro"} for p in paths]  # noqa: E731
+    router.seed(network={"egress": "deny", "allow": [A, B]}, folders=ro(kept, removed))
+    _ok(router.put("network", {"remove": B}))
+    _ok(router.put("folders", {"remove": {"path": removed}}))
+    before = router.layout.spec_path.read_bytes()
+    for path, body in (("network", {"egress": "deny", "allow": [A, B, NAMED]}), ("network", {"egress": "allow", "allow": [A, B]}),
+                       ("folders", {"folders": ro(kept, removed, named)})):
+        status, payload = router.put(path, body)
+        assert status == 422 and payload["detail"] == (ONE_NETWORK_CHANGE if path == "network" else ONE_FOLDER_CHANGE)
+    assert router.layout.spec_path.read_bytes() == before
+    assert _saved(router)["network"] == {"egress": "deny", "allow": [A]} and _by_path(_saved(router)["folders"]) == ro(kept)
+
+
 # -- outcomes ------------------------------------------------------------------------------------------------
 
 def test_removing_what_is_gone_works_and_adding_what_is_listed_adds_no_second_entry(router, fake_home):  # noqa: F811
@@ -261,6 +276,9 @@ def test_a_destination_is_removed_by_its_host_its_port_and_its_program(router):
     ("network", {"set": "allow"}), ("network", [{"add": A}]), ("network", "add"),
     ("folders", {"add": {"path": "/x", "access": "ro"}, "folders": []}), ("folders", {"remove": "/x"}),
     ("folders", {"set": None}), ("folders", ["add"]),
+    ("network", {"egress": "deny", "allow": [A, B]}), ("network", {"egress": "deny"}), ("network", {}),
+    ("network", {"egress": "deny", "allow": [], "approved": []}), ("network", {"replace": {"allow": []}}),
+    ("folders", {"folders": []}), ("folders", {"folders": [{"path": "/x", "access": "ro"}]}), ("folders", {}),
 ])
 def test_a_body_that_names_no_single_change_is_refused_with_what_to_send(router, path, body):
     router.seed(network={"egress": "deny", "allow": [A]})
@@ -408,6 +426,8 @@ _HOSTILE_NETWORK = [
     ({"remove": {"host": "a." * (LONG // 2), "port": "9" * LONG}}, "Each destination needs an address and a port."),
     ({"set": {"egress": "allow" * (LONG // 5)}}, "Internet access must be deny or allow."),
     ({"add": {"cidr": "203.0.113.9", "port": 443}, **{f"k{n}": n for n in range(LONG // 8)}}, ONE_NETWORK_CHANGE),
+    ({"add" * (LONG // 3): {}}, ONE_NETWORK_CHANGE),
+    ({"egress": "deny", "allow": [{"cidr": "203.0.113.9", "port": 443}] * (LONG // 40)}, ONE_NETWORK_CHANGE),
 ]
 
 
@@ -440,6 +460,8 @@ def test_a_long_path_in_a_folder_change_is_refused_within_five_seconds(tmp_path,
     assert _within(5, lambda: S.changed_folders(folders, {"remove": {"path": spelled}}, layout)) == ("answer", [])
     crowded = {"add": {"path": kept, "access": "rw"}, **{f"k{n}": n for n in range(LONG // 8)}}
     assert _within(5, lambda: S.changed_folders(folders, crowded, layout)) == ("refused", ONE_FOLDER_CHANGE)
+    for body in ({"x" * LONG: {"path": kept}}, {"folders": [{"path": kept, "access": "ro"}] * (LONG // 40)}):
+        assert _within(5, lambda: S.changed_folders(folders, body, layout)) == ("refused", ONE_FOLDER_CHANGE)
 
 
 def test_a_port_given_as_text_is_a_number_of_at_most_five_ascii_digits():

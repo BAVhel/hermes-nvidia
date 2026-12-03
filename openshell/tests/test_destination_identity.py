@@ -166,9 +166,10 @@ def test_the_launcher_answers_stores_and_loads_the_list_it_was_sent(tmp_path, mo
     async def scenario():
         await sup.start()
         try:
-            for allow in ([FIRST, CONTROL], [FIRST, CONTROL, SECOND], [CONTROL, SECOND]):
+            for change, allow in (({"add": FIRST}, [FIRST]), ({"add": CONTROL}, [FIRST, CONTROL]),
+                                  ({"add": SECOND}, [FIRST, CONTROL, SECOND]), ({"remove": FIRST}, [CONTROL, SECOND])):
                 before = len(api.revisions["hermes-work"])
-                status, payload, _ = await put(LD._req(), json.dumps({"egress": "deny", "allow": allow}).encode())
+                status, payload, _ = await put(LD._req(), json.dumps(change).encode())
                 assert status == 200 and payload["network"]["allow"] == allow
                 assert (await get(LD._req(), b""))[1]["network"]["allow"] == allow
                 assert sup.status()["applied"]["network"]["allow"] == allow and not sup.status()["pending"]["network"]
@@ -215,9 +216,14 @@ def _client():
 def test_every_edit_of_the_page_is_what_is_saved(fake_home, case, edits):  # noqa: F811
     client, layout = _client(), current_profile()
     try:
+        listed = []
         for allow in edits:
-            answer = client.put("/api/plugins/openshell/network", json={"egress": "deny", "allow": allow})
-            assert answer.status_code == 200 and answer.json()["network"]["allow"] == allow
+            for change in ([{"remove": rule} for rule in listed if rule not in allow]
+                           + [{"add": rule} for rule in allow if rule not in listed]):
+                answer = client.put("/api/plugins/openshell/network", json=change)
+                assert answer.status_code == 200
+            listed = allow
+            assert answer.json()["network"]["allow"] == allow
             assert client.get("/api/plugins/openshell/config").json()["network"]["allow"] == allow
             assert S.load_spec(layout)["network"]["allow"] == allow
             assert loaded(S.load_spec(layout)["network"]["allow"]) == wanted(allow)

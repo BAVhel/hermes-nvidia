@@ -370,8 +370,8 @@ def _path_key(path: str) -> str:
 
 def changed_folders(folders: list[dict], body, layout: ProfileLayout) -> list[dict]:
     """The folder list *folders* with the one change *body* names: ``{"add": {"path", "access"}}``,
-    ``{"remove": {"path"}}`` or ``{"set": {"path", "access"}}``. A body that holds the whole list
-    (``folders_from_body``) replaces the list.
+    ``{"remove": {"path"}}`` or ``{"set": {"path", "access"}}``. A body that holds the whole list names no
+    single change and is refused.
 
     Only the folder the body names is checked and changed; every other entry stays as it is saved. Adding a
     folder that is listed sets its access and adds no second entry. Removing names the path as the list shows it
@@ -379,8 +379,6 @@ def changed_folders(folders: list[dict], body, layout: ProfileLayout) -> list[di
     already out. Setting the access of a folder that is not listed is refused."""
     from .layout import PATH_CHARS
 
-    if isinstance(body, dict) and not any(kind in body for kind in _CHANGES):
-        return folders_from_body(body, layout)
     kind, entry = _one_change(body, ONE_FOLDER_CHANGE)
     out = [dict(folder) for folder in folders]
     if kind == "remove":
@@ -427,15 +425,12 @@ def changed_network(network: dict, body, *, host_loopback: str = "unknown", rule
                     allow_all: bool = True) -> dict:
     """The saved network policy *network* with the one change *body* names: ``{"add": {destination}}``,
     ``{"remove": {destination}}`` or ``{"set": {"egress": "deny" | "allow"}}``. A body that holds the internet
-    setting and the whole list (``network_from_body``) replaces both.
+    setting and the whole list names no single change and is refused.
 
     Only what the body names changes: the other destinations, the internet setting and the rules saved from chat
     cards (``approved``) stay as they are saved. A destination to add is checked as ``allow_entry`` checks it and
     is not added a second time. One to remove is named by its host or address block, its port and its program;
     one that is not listed is already out."""
-    if isinstance(body, dict) and not any(kind in body for kind in _CHANGES):
-        return network_from_body(body, host_loopback=host_loopback, rules=rules, allow_all=allow_all,
-                                 approved=network.get("approved"))
     kind, entry = _one_change(body, ONE_NETWORK_CHANGE)
     allow = [dict(rule) for rule in network.get("allow") or []]
     out = {**network, "allow": allow}
