@@ -412,10 +412,18 @@ def _log_line(layout) -> str:
     return lines[-1][-300:] if lines else ""
 
 
+# What a switch-on answers when OpenShell refused the sandbox's policy for an address that shares its port.
+SHARED_PORT = ("The sandbox didn't start: an IP address or range in the allowed destinations shares its port with "
+               "another destination. Remove the address, then turn the sandbox on.")
+
+
 def wait_ready(layout, port: int, token: str, service: LoginService, timeout: float = READY_TIMEOUT,
                sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> dict:
     """Block until the launcher reports its sandbox running; raise with the launcher's reason if it
-    fails or its service stops first."""
+    fails or its service stops first. A start that OpenShell refused because an IP address or range shares
+    its port is said in the page's own words, with the way out (``SHARED_PORT``)."""
+    from .driver import shares_a_port
+
     start = clock()
     while clock() - start < timeout:
         status, payload = launcher_call(port, token, "GET", "status", timeout=3.0)
@@ -424,7 +432,10 @@ def wait_ready(layout, port: int, token: str, service: LoginService, timeout: fl
             if state == "running":
                 return payload
             if state in ("failed", "exited", "stopped"):
-                reason = str(payload.get("error") or state).split("\n")[0]
+                error = str(payload.get("error") or state)
+                if shares_a_port(error):
+                    raise SwitchError(SHARED_PORT, 502)
+                reason = error.split("\n")[0]
                 raise SwitchError(f"The sandbox didn't start: {reason}", 502)
         elif status == 401:
             raise SwitchError(f"Port {port} answers with another token; is another sandbox using it?", 502)

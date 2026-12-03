@@ -95,7 +95,7 @@ The agent can also ask for a folder during a chat. See [Approval cards](cards.md
 
 1. On the Sandbox page, choose **Add destination…**.
 2. Enter a hostname or an address range (CIDR), and a port.
-   An IP address or a range needs a port that no other destination uses: see
+   An IP address or a range needs a port to itself, and the page refuses a pair it can see: see
    [Known issues](known-issues.md#an-ip-address-on-a-port-that-another-destination-uses).
 3. Confirm.
 

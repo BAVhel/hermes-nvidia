@@ -45,9 +45,10 @@ The Sandbox page says why, with **Check again**.
 |---|---|
 | "The sandbox didn't start within 240 seconds." | Turn the switch on again. On Windows, run `hermes -p <profile> sandbox runtime install` first if the sandbox's programs are not installed yet |
 | "The sandbox didn't finish starting. Turn it on again." | Turn the switch on again. Hermes was restarted while the sandbox was starting |
+| "The sandbox didn't start: an IP address or range in the allowed destinations shares its port with another destination. ..." | Remove the address on the Sandbox page, then turn the switch on. See [Known issues](known-issues.md#an-ip-address-on-a-port-that-another-destination-uses) |
 | "... openshell sandbox create --name failed (1): ..." | If the destinations hold an IP address or a range, see [Known issues](known-issues.md#an-ip-address-on-a-port-that-another-destination-uses) |
 
-In the first two cases the plugin has stopped the launcher and removed the login service, and the
+In the first three cases the plugin has stopped the launcher and removed the login service, and the
 profile runs on the host.
 
 ### Other reasons

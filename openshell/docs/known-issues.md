@@ -173,15 +173,22 @@ See [Security](security.md#services-on-this-computer-windows).
 
 ### An IP address on a port that another destination uses
 
-An IP address or a range (`203.0.113.0/24`) added with **Add destination…** keeps the sandbox
-from starting when another destination uses its port: a website, a site allowed from a chat or
-another address. The page does not refuse the save. On Windows the notice of a failed
-**Restart** holds "network endpoint ambiguity validation failed".
+An IP address or a range (`203.0.113.0/24`) needs a port to itself. **Add destination…** refuses
+one on a port that a website, a site allowed from a chat or another address uses, and a website on
+a port that an address uses: "Port 443 is in use by postman-echo.com, and an IP address or range
+needs a port to itself."
 
-- While the address shows "Pending": press **Remove** on it instead of **Restart**.
-- After a switch-on that did not start: remove the address and switch on again.
-- After **Restart** the page cannot start the sandbox, and its switch does not respond. Do not
-  reload the window: a reloaded page does not offer **Switch back**.
+The page compares the destinations it has saved. When OpenShell refuses an address that the page
+let through:
+
+- With the sandbox on, the dialog says "Not added: an IP address or range needs a port that
+  nothing else in the sandbox uses." and the list stays as it was.
+- With the sandbox off, the address is saved, and the switch-on says "The sandbox didn't start:
+  an IP address or range in the allowed destinations shares its port with another destination."
+  Remove the address and switch on again.
+- While an address shows "Pending": press **Remove** on it instead of **Restart**.
+- After a **Restart** that did not start the sandbox, the page cannot start it, and its switch
+  does not respond. Do not reload the window: a reloaded page does not offer **Switch back**.
   1. Run `hermes -p <profile> sandbox off` in a terminal.
   2. Two to three minutes later the page reads "The sandbox isn't answering.": press
      **Switch back** ([Troubleshooting](troubleshooting.md#the-sandbox-isnt-answering)).
