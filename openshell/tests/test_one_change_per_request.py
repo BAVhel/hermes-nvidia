@@ -24,7 +24,7 @@ from openshell.launcher.layout import LayoutError, current_profile
 
 A = {"cidr": "203.0.113.1/32", "port": 443}
 B = {"cidr": "203.0.113.2/32", "port": 443}
-ELSEWHERE = {"cidr": "203.0.113.3/32", "port": 443}
+ELSEWHERE = {"cidr": "203.0.113.3/32", "port": 8444}
 NAMED = {"cidr": "203.0.113.4/32", "port": 8443}
 WIKI = C.host_rule("www.wikipedia.org", (80, 443))
 LONG = 200_000

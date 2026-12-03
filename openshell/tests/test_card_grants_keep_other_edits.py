@@ -14,7 +14,7 @@ from test_cards import channel, harness  # noqa: F401  (the cards' launcher side
 
 A = {"cidr": "203.0.113.1/32", "port": 443}
 B = {"cidr": "203.0.113.2/32", "port": 443}
-ELSEWHERE = {"cidr": "203.0.113.3/32", "port": 443}
+ELSEWHERE = {"cidr": "203.0.113.3/32", "port": 8444}
 WIKI = C.host_rule("www.wikipedia.org", (80, 443))
 
 

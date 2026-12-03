@@ -137,7 +137,7 @@ def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_on(tmp
     status, after, _ = _call(routes, "PUT", "network", {"remove": POSTMAN})
     assert status == 200, after
     assert after["network"]["allow"] == [] and after["network"]["approved"] == {WIKI["name"]: WIKI}
-    added = {"cidr": "203.0.113.0/24", "port": 443}  # (the test's driver filters by address)
+    added = {"cidr": "203.0.113.0/24", "port": 8443}  # (the test's driver filters by address)
     status, after, _ = _call(routes, "PUT", "network", {"add": added})
     assert status == 200, after
     assert after["network"]["allow"] == [added]
@@ -156,12 +156,12 @@ def test_a_destination_is_removed_and_added_beside_a_saved_approval_while_off(fa
         done = client.put("/api/plugins/openshell/network", json={"remove": POSTMAN})
         assert done.status_code == 200, done.text
         assert done.json()["network"]["allow"] == [] and done.json()["network"]["approved"] == {WIKI["name"]: WIKI}
-        done = client.put("/api/plugins/openshell/network", json={"add": {"cidr": "203.0.113.0/24", "port": 443}})
+        done = client.put("/api/plugins/openshell/network", json={"add": {"cidr": "203.0.113.0/24", "port": 8443}})
         assert done.status_code == 200, done.text
         assert network_policy(load_spec(layout))["approved"] == {WIKI["name"]: WIKI}
         refused = client.put("/api/plugins/openshell/network", json={**config["network"], "allow": []})
         assert refused.status_code == 422 and refused.json()["detail"].startswith("Expected one change: ")
-        assert network_policy(load_spec(layout))["allow"] == [{"cidr": "203.0.113.0/24", "port": 443}]
+        assert network_policy(load_spec(layout))["allow"] == [{"cidr": "203.0.113.0/24", "port": 8443}]
     finally:
         _save(layout)
 

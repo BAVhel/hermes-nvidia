@@ -421,6 +421,43 @@ def _destination_key(entry: dict) -> tuple:
     return "cidr", raw, port, ""
 
 
+def _endpoint_blocks(endpoint: dict) -> frozenset:
+    """The address blocks a stored endpoint is limited to, as OpenShell compares them: trimmed, in lower case."""
+    blocks = endpoint.get("allowed_ips")
+    return frozenset(str(block).strip().lower() for block in blocks) if isinstance(blocks, list) else frozenset()
+
+
+def _endpoint_uses(endpoint: dict, port: int) -> bool:
+    """Whether a stored endpoint names *port*: in its ``ports`` when that list holds any, else as its ``port``."""
+    ports = endpoint.get("ports")
+    ports = ports if isinstance(ports, list) and ports else [endpoint.get("port")]
+    return any(not isinstance(named, bool) and _port_number(named) == port for named in ports)
+
+
+def _port_to_itself(rule: dict, network: dict) -> None:
+    """Refuse the destination *rule* to add where the saved policy *network* shows a pair that OpenShell
+    refuses: an IP address or range shares no port with an endpoint that is limited to other address blocks.
+    An address is refused on a port that a listed website, another listed address or an endpoint of a rule
+    saved under ``approved`` uses, and a website on a port that an address uses. Only the destination to add
+    is checked, in one pass over the saved endpoints: a pair the saved policy holds already stays as it is."""
+    port = rule["port"]
+    own = frozenset() if rule.get("host") else frozenset([str(rule["cidr"]).lower()])
+    users = [(known.get("host") or known.get("cidr"), not known.get("host"),
+              frozenset() if known.get("host") else frozenset([str(known.get("cidr")).lower()]), known)
+             for known in network.get("allow") or []]
+    for name, stored in (network.get("approved") or {}).items():
+        endpoints = stored.get("endpoints") if isinstance(stored, dict) else None
+        for endpoint in endpoints if isinstance(endpoints, list) else []:
+            if isinstance(endpoint, dict):
+                blocks = _endpoint_blocks(endpoint)
+                host = endpoint.get("host")
+                users.append((host or next(iter(sorted(blocks)), name), not host, blocks, endpoint))
+    for user, hostless, blocks, endpoint in users:
+        if (hostless or not rule.get("host")) and blocks != own and _endpoint_uses(endpoint, port):
+            raise LayoutError(f"Port {port} is in use by {_shown(str(user))}, and an IP address or range needs a "
+                              "port to itself.")
+
+
 def changed_network(network: dict, body, *, host_loopback: str = "unknown", rules=("cidr",),
                     allow_all: bool = True) -> dict:
     """The saved network policy *network* with the one change *body* names: ``{"add": {destination}}``,
@@ -429,8 +466,9 @@ def changed_network(network: dict, body, *, host_loopback: str = "unknown", rule
 
     Only what the body names changes: the other destinations, the internet setting and the rules saved from chat
     cards (``approved``) stay as they are saved. A destination to add is checked as ``allow_entry`` checks it and
-    is not added a second time. One to remove is named by its host or address block, its port and its program;
-    one that is not listed is already out."""
+    is not added a second time; an IP address or range is added only on a port to itself (``_port_to_itself``).
+    One to remove is named by its host or address block, its port and its program; one that is not listed is
+    already out."""
     kind, entry = _one_change(body, ONE_NETWORK_CHANGE)
     allow = [dict(rule) for rule in network.get("allow") or []]
     out = {**network, "allow": allow}
@@ -447,6 +485,7 @@ def changed_network(network: dict, body, *, host_loopback: str = "unknown", rule
         if rule not in allow:
             if len(allow) >= MAX_ALLOWS:
                 raise LayoutError(f"At most {MAX_ALLOWS} destinations.")
+            _port_to_itself(rule, network)
             allow.append(rule)
     else:
         gone = _destination_key(entry)
