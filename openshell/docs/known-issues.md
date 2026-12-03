@@ -224,9 +224,6 @@ destinations. Two programs that save within the same moment do not see each othe
 later one is kept, and the other program can answer with an error. The page then shows the lists
 as they are saved. Make the missing change again.
 
-When the restart for a folder you allowed from a card fails, the launcher puts the folder list back
-as it was when you answered the card. A folder change made on the page in between is undone with it.
-
 ## Keys and providers
 
 ### Keys set from a terminal

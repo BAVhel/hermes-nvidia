@@ -3663,7 +3663,7 @@ class Cards:
 
     async def _restart_failed(self, batch: list[dict], net: list[dict], error: str, done: dict) -> None:
         """The new grants kept the sandbox from starting: put everything back and start as before."""
-        from .spec import update_spec
+        from .spec import edit_spec
 
         for entry in batch:
             card = entry.get("card")
@@ -3673,8 +3673,18 @@ class Cards:
                 self.grants = [g for g in self.grants if not (g["kind"] == "access" and g["path"] == card["path"]
                                                               and g.get("applied_at") is None)]
             elif "spec_folders_before" in entry:
-                self._sup.set_spec(await asyncio.to_thread(update_spec, self._layout,
-                                                           folders=entry["spec_folders_before"]))
+                # Only this card's folder is put back as it was when the card was answered, and only while the
+                # list the file holds names it: a folder another client removed since then stays out. The rest
+                # of the list is read from the file inside the write, so what that client saved stays.
+                key = dir_key(card["path"])
+                was = [f for f in entry["spec_folders_before"] if dir_key(f["path"]) == key]
+
+                def take_back(spec: dict, key: str = key, was: list = was) -> dict:
+                    listed = spec.get("folders") or []
+                    others = [f for f in listed if dir_key(f["path"]) != key]
+                    return {"folders": others + (was if len(others) < len(listed) else [])}
+
+                self._sup.set_spec(await asyncio.to_thread(edit_spec, self._layout, take_back))
             self._history("grant failed", card, scope=entry["scope"], error=error)
             self._target_for(card, status="failed", error=error)
             await self._deliver(card["chat"], f"Access to {card['path']} could not be granted: {error}")
