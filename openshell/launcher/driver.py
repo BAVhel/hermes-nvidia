@@ -31,6 +31,24 @@ class ProposalChanged(RuntimeError):
         self.proposal = proposal
 
 
+REFUSAL_CHARS = 4000  # the most of OpenShell's text for a refusal that is looked at
+
+
+class PolicyRefused(RuntimeError):
+    """OpenShell refused a policy: its gateway turned the request down, or the sandbox rejected the revision.
+    The sandbox keeps the policy it had. The message holds OpenShell's own text. A policy that could not be
+    sent, and a revision that was not confirmed in time, are not refusals."""
+
+
+def shares_a_port(text) -> bool:
+    """Whether *text* holds OpenShell's words for endpoints that share a port and differ in their address
+    blocks: what it says of an IP address or range on a port that another destination uses. The first
+    ``REFUSAL_CHARS`` characters are looked at; line breaks and the frame the CLI draws beside a long message
+    read as spaces."""
+    flat = " ".join(str(text)[:REFUSAL_CHARS].replace("\u2502", " ").split())
+    return "conflicting metadata:" in flat and "allowed_ips=" in flat
+
+
 @dataclass
 class LaunchRequest:
     sandbox_id: str

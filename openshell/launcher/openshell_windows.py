@@ -51,7 +51,8 @@ from typing import Optional
 
 from . import usage_data, windows_programs
 from ..loopback_env import DIRECT, LOOPBACK_ENV
-from .driver import DriverUnavailable, LaunchRequest, NotSupported, ProposalChanged, SandboxDriver
+from .driver import (REFUSAL_CHARS, DriverUnavailable, LaunchRequest, NotSupported, PolicyRefused, ProposalChanged,
+                     SandboxDriver)
 from .gateway_service import TELEMETRY_OFF, gateway_log
 from .gateway_watch import GatewayWatch, registered as gateway_registered
 from .layout import inside, legacy_secret_cache_paths
@@ -334,6 +335,22 @@ class CliError(RuntimeError):
     pass
 
 
+# What ``openshell policy set`` prints when the gateway judged a policy and turned it down, as against a policy
+# that never reached it: the status of such an answer, the title of the check that failed, and the words for a
+# pair of endpoints it names. Compared in lower case.
+_REFUSAL_WORDS = ("status: failedprecondition", "status: invalidargument", "ambiguity validation failed",
+                  "conflicting metadata")
+
+
+def _gateway_refused(out: str) -> bool:
+    """Whether the output of a failed ``openshell policy set`` holds the gateway's words for a policy it
+    refused. The first and the last ``REFUSAL_CHARS`` characters are looked at: the status and the title open
+    the message, and the pairs it names close it."""
+    seen = out[:REFUSAL_CHARS] + " " + out[-REFUSAL_CHARS:]
+    flat = " ".join(seen.replace("\u2502", " ").split()).lower()
+    return any(words in flat for words in _REFUSAL_WORDS)
+
+
 # Console children of a windowless process each get a new console window unless told not to.
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
@@ -481,8 +498,8 @@ class CliGateway:
     def set_policy(self, name: str, path: Path, timeout: float = LOAD_TIMEOUT) -> dict:
         """Submit a policy and let the CLI wait (``--wait``) until its revision loads, at most *timeout*.
         ``{"code", "version", "unchanged", "out"}``: code 0 loaded (or superseded, or unchanged), 124 still
-        loading when the wait ended (submitted all the same), 1 the sandbox rejected it. Anything else
-        (no gateway, a bad file) raises."""
+        loading when the wait ended (submitted all the same), 1 the sandbox rejected it. A policy the gateway
+        refuses raises ``PolicyRefused``; anything else (no gateway, a bad file) raises ``CliError``."""
         raw = self.run("policy", "set", name, "--policy", str(path), "--wait", "--timeout", str(max(1, int(timeout))),
                        timeout=timeout + 30, check=False)
         code_text, _, out = raw.partition("\n")
@@ -490,7 +507,8 @@ class CliGateway:
         submitted, unchanged = _SUBMITTED_RE.search(out), _UNCHANGED_RE.search(out)
         version = int((submitted or unchanged).group(1)) if (submitted or unchanged) else None
         if code not in (0, 124) and not (code == 1 and submitted):
-            raise CliError(f"openshell policy set failed ({code}): {out[-600:]}")
+            failed = f"openshell policy set failed ({code}): {out[-600:]}"
+            raise PolicyRefused(failed) if _gateway_refused(out) else CliError(failed)
         return {"code": code, "version": version, "unchanged": bool(unchanged) and not submitted, "out": out}
 
     def rules(self, name: str, status: str = "") -> list[dict]:
@@ -1398,7 +1416,7 @@ class OpenShellWindowsDriver(CredentialSinkMixin, SandboxDriver):
         if state["failed"] or (sent["code"] == 1 and not state["loaded"]):
             detail = next((r.get("load_error") for r in self.gw.revisions(name)
                            if int(r.get("version") or 0) == version), None) or sent["out"][-300:]
-            raise RuntimeError(f"the sandbox rejected policy revision {version}: {detail}")
+            raise PolicyRefused(f"the sandbox rejected policy revision {version}: {detail}")
         waited = round(time.monotonic() - started, 2)
         if not state["loaded"]:
             self._note(f"policy revision {version} ({label}) not loaded after {waited:.1f}s")

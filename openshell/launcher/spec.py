@@ -502,11 +502,20 @@ def edit_folders(layout: ProfileLayout, body) -> dict:
 
 
 def edit_network(layout: ProfileLayout, body, *, host_loopback: str = "unknown", rules=("cidr",),
-                 allow_all: bool = True) -> dict:
+                 allow_all: bool = True, done: dict | None = None) -> dict:
     """One network change from the settings page, applied to the policy the saved spec holds at this moment
-    (``changed_network``). Both routers answer a ``PUT network`` with this."""
-    return edit_spec(layout, lambda spec: {"network": changed_network(
-        network_policy(spec), body, host_loopback=host_loopback, rules=rules, allow_all=allow_all)})
+    (``changed_network``). Both routers answer a ``PUT network`` with this. A caller that hands in a mapping as
+    *done* finds in it what the edit did: ``add``, whether the body adds a destination, and ``added``, the
+    destinations it put on the saved list (none when the one it names was listed already)."""
+    def change(spec: dict) -> dict:
+        saved = network_policy(spec)
+        network = changed_network(saved, body, host_loopback=host_loopback, rules=rules, allow_all=allow_all)
+        if done is not None:
+            done["add"] = isinstance(body, dict) and "add" in body
+            done["added"] = network["allow"][len(saved.get("allow") or []):]
+        return {"network": network}
+
+    return edit_spec(layout, change)
 
 
 # -- the stored sandbox configuration: an OpenShell sandbox policy -------------------------------------

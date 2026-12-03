@@ -2200,5 +2200,55 @@ try {
 } catch (error) {
   out.oneChange.refusedError = String(error && error.stack ? error.stack : error)
 }
+// A destination the launcher did not keep (its 422 for an add that OpenShell refused): the Add dialog's confirm
+// fails with the launcher's sentence. The page drawn from the answers that follow has no "Pending" row and no
+// restart bar; drawn from a saved list that holds the destination while the sandbox runs without it, it has both.
+try {
+  const sentence = 'Not added: an IP address or range needs a port that nothing else in the sandbox uses.'
+  const words = P.errorText(new Error(`422: ${JSON.stringify({ detail: sentence })}`))
+  const refuse = async () => {
+    throw new Error(words)
+  }
+  const listed = { host: 'postman-echo.com', port: 443 }
+  const address = { cidr: '203.0.113.7/32', port: 8443 }
+  const asked = []
+  const drawn = (allow, appliedAllow) => {
+    const status = { ...on, restart_required: allow.length !== appliedAllow.length, applied: { network: { egress: 'deny', allow: appliedAllow } } }
+    const tree = P.NetworkSection({
+      config: { network: { egress: 'deny', allow }, endpoints: [], capabilities: {} },
+      status,
+      send: refuse,
+      sendQuietly: refuse,
+      pending: false,
+      ask: dialog => asked.push(dialog)
+    })
+    const lists = deep(tree, 'List')
+    host.state = {}
+    const bar = P.RestartBar({ status, send: () => {} })
+    return {
+      tree,
+      rows: deep(lists[lists.length - 1], 'Row').map(row => ({ title: row.props.title, pending: Boolean(row.props.meta) })),
+      bar: bar ? deepTexts(bar).join(' | ') : null
+    }
+  }
+  deep(drawn([listed], [listed]).tree, 'AddButton')[0].props.onClick()
+  const confirm = asked[0].next(address)
+  log.length = 0
+  const outcome = await confirm.run().then(() => 'done', error => error.message)
+  const dialog = P.Dialogs({ dialog: confirm, setDialog: () => {}, send: refuse })
+  const after = drawn([listed], [listed])
+  const kept = drawn([listed, address], [listed])
+  out.oneChange.notKept = {
+    words,
+    outcome,
+    notices: log.filter(entry => 'notify' in entry).length,
+    dialog: { type: dialog.type, open: dialog.props.open, confirmIsTheCall: dialog.props.onConfirm === confirm.run },
+    rows: after.rows,
+    bar: after.bar,
+    kept: { rows: kept.rows, bar: kept.bar }
+  }
+} catch (error) {
+  out.oneChange.notKeptError = String(error && error.stack ? error.stack : error)
+}
 
 process.stdout.write(JSON.stringify(out))

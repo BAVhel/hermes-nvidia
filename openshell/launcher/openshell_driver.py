@@ -58,7 +58,7 @@ from typing import Optional
 from . import held, usage_data
 from . import categories
 from .credential_sink import PLACEMENTS, PROTOCOLS, CredentialDecl, Endpoint
-from .driver import DriverUnavailable, LaunchRequest, NotSupported, ProposalChanged, SandboxDriver
+from .driver import DriverUnavailable, LaunchRequest, NotSupported, PolicyRefused, ProposalChanged, SandboxDriver
 from .gateway_watch import GatewayWatch, registered as gateway_registered
 
 log = logging.getLogger("openshell.driver")
@@ -2603,6 +2603,18 @@ def gateway_endpoint(cfg: OpenShellConfig) -> tuple[str, dict]:
     return f"{parts.hostname}:{parts.port or 443}", files
 
 
+def _gateway_refused(exc) -> bool:
+    """Whether a policy update that raised is the gateway's own refusal of the policy (the gRPC status
+    ``FAILED_PRECONDITION`` or ``INVALID_ARGUMENT``), as against a request that did not reach the gateway or
+    got no answer."""
+    code = getattr(exc, "code", None)
+    try:
+        code = code() if callable(code) else code
+    except Exception:
+        return False
+    return getattr(code, "name", None) in ("FAILED_PRECONDITION", "INVALID_ARGUMENT")
+
+
 # -- the driver ----------------------------------------------------------------------------------------
 
 class OpenShellDriver(CredentialSinkMixin, SandboxDriver):
@@ -3177,10 +3189,15 @@ class OpenShellDriver(CredentialSinkMixin, SandboxDriver):
         return None
 
     def _update(self, policy: dict, annotations: dict) -> dict:
-        result = self.api.update_policy(self._require(), policy, annotations)
+        try:
+            result = self.api.update_policy(self._require(), policy, annotations)
+        except Exception as exc:
+            if _gateway_refused(exc):
+                raise PolicyRefused(str(exc)) from exc
+            raise
         status = self._wait_loaded(int(result["version"]))
         if status.get("status") == "failed":
-            raise RuntimeError(f"the sandbox rejected policy revision {result['version']}: {status.get('load_error')}")
+            raise PolicyRefused(f"the sandbox rejected policy revision {result['version']}: {status.get('load_error')}")
         # ``loaded``: the revision (or a later one that superseded it) is in force; False with ``timed_out``
         # means submitted but not confirmed within LOAD_TIMEOUT (the caller says so instead of "in place").
         loaded = status.get("status") == "loaded" or (

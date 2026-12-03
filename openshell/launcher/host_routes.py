@@ -41,7 +41,7 @@ import time
 from typing import Callable, Optional
 
 from . import handback, pins
-from .driver import NotSupported, ProposalChanged
+from .driver import REFUSAL_CHARS, NotSupported, PolicyRefused, ProposalChanged, shares_a_port
 from .layout import LayoutError
 from .local_models_page import LocalModelsRoutes
 from .proxy import HostHandler, Request
@@ -70,6 +70,9 @@ _EVENT_CLASSES = ("NET", "HTTP", "SSH", "PROC", "FINDING", "CONFIG", "LIFECYCLE"
 _MAX_REASON = 500
 SWITCH_OFF_LINGER = 5.0  # seconds the launcher stays up after switch/off answered (status probes only)
 _REVEAL_MAX, _REVEAL_WINDOW = 5, 30.0
+# What ``PUT network`` answers for a destination to add that OpenShell refused while the sandbox runs.
+REFUSED_PORT = "Not added: an IP address or range needs a port that nothing else in the sandbox uses."
+REFUSED_ADD = "Not added: OpenShell refused the sandbox's policy with this destination."
 HANDBACK_VIEW_TTL = 5.0  # seconds ``GET handback`` answers from its last list (the page opens, then the click)
 HANDBACK_TEXT_ROWS = 200  # the most changed skill and memory files one answer lists; the rest is a count
 # The config.yaml entries a custom-endpoint write of the user's may change (Hermes's handler writes the provider
@@ -288,21 +291,42 @@ class HostRoutes:
     async def _put_network(self, req: Request, body: bytes):
         """One network change (``spec.changed_network``), applied to the policy the saved spec holds.
         Saved on the host first; where the driver applies network rules live and a sandbox runs,
-        applied now too (nothing pends). A live apply that fails leaves the edit saved and pending."""
+        applied now too (nothing pends). A destination to add that OpenShell refuses is taken out of the saved
+        policy again and the answer is 422: the list is as it was. An apply that fails in any other way, and a
+        refused removal or internet setting, leave the edit saved and pending."""
         caps = self._sup.driver.capabilities()
+        done: dict = {}
         status, payload, extra = await self._edit_spec(body, lambda data: edit_network(
             self._sup.layout, data, host_loopback=caps["host_loopback"],
-            rules=tuple(caps.get("network_rules", ("cidr",))), allow_all=caps.get("egress_allow_all", True)))
+            rules=tuple(caps.get("network_rules", ("cidr",))), allow_all=caps.get("egress_allow_all", True),
+            done=done))
         if status != 200 or not (caps.get("network_live") and self._sup.running()):
             return status, payload, extra
         try:
             result = await self._sup.apply_network(network_policy(self._sup.spec))
         except Exception as exc:
+            if isinstance(exc, PolicyRefused) and done.get("add") and await self._take_back(done.get("added") or []):
+                log.warning("profile %s: OpenShell refused the policy with a destination to add: %s",
+                            self._sup.layout.name, str(exc)[:REFUSAL_CHARS])
+                return 422, {"detail": REFUSED_PORT if shares_a_port(exc) else REFUSED_ADD}, {}
             return 200, {**payload, "live_error": f"Saved; not applied to the running sandbox: {exc}"}, extra
         status, payload, extra = await self._config(None, b"")
         if isinstance(result, dict) and result.get("loaded") is False and not result.get("skipped"):
             payload = {**payload, "live_note": "Saved; the sandbox has not confirmed the new rules yet."}
         return status, payload, extra
+
+    async def _take_back(self, added: list) -> bool:
+        """Take the destinations a refused request put on the saved list out of it again: the opposite change,
+        applied to the policy the file holds at this moment, so what another client saved meanwhile stays.
+        True when the saved policy holds none of them afterwards."""
+        async with self._spec_lock:
+            try:
+                for rule in added:
+                    self._sup.set_spec(await asyncio.to_thread(edit_network, self._sup.layout, {"remove": rule}))
+            except Exception as exc:
+                log.warning("profile %s: a refused destination stays saved: %s", self._sup.layout.name, exc)
+                return False
+        return True
 
     async def _check_folder(self, req: Request, body: bytes):
         return await _check(body, lambda data: folder_from_entry(data, self._sup.layout))
