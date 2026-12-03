@@ -6,7 +6,7 @@ from test_desktop_switch_js import run  # noqa: F401  (the Node run, once per mo
 
 def _found(run, part):  # noqa: F811
     found = run["oneChange"]
-    assert "error" not in found and "foldersError" not in found, found
+    assert not {"error", "foldersError", "refusedError"} & set(found), found
     return found[part]
 
 
@@ -53,3 +53,12 @@ def test_one_click_folder_edits_name_their_one_row(run):  # noqa: F811
         _put("/folders", {"remove": {"path": "/home/you/kept"}}),
         _put("/folders", {"set": {"path": "/home/you/added-elsewhere", "access": "ro"}}),
     ]
+
+
+def test_a_refusal_that_comes_from_the_save_is_what_the_add_dialog_shows(run):  # noqa: F811
+    refused = _found(run, "refused")
+    sentence = "spec.yaml has its own rule for new.example:443; edit it there."
+    assert refused["words"] == sentence    # the route's 422, as the page words a failed call
+    assert refused["outcome"] == sentence  # the confirm fails with it: no success, and nothing swallowed as a toast
+    assert refused["notices"] == 0
+    assert refused["dialog"] == {"type": "ConfirmDialog", "open": True, "confirmIsTheCall": True}

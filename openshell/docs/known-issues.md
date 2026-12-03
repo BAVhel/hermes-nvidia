@@ -217,6 +217,16 @@ by its `\\server\share` path and by a mapped drive letter. Copy the files to a l
 A folder saved under such a path keeps the sandbox from starting, and the message names the
 folder. Remove it on the Sandbox page, then add the folder by its drive path.
 
+### Two programs that save a change in the same moment
+
+The Sandbox page and `hermes sandbox on` in a terminal each save a profile's folders and
+destinations. Two programs that save within the same moment do not see each other's change: the
+later one is kept, and the other program can answer with an error. The page then shows the lists
+as they are saved. Make the missing change again.
+
+When the restart for a folder you allowed from a card fails, the launcher puts the folder list back
+as it was when you answered the card. A folder change made on the page in between is undone with it.
+
 ## Keys and providers
 
 ### Keys set from a terminal

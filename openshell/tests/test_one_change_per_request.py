@@ -8,6 +8,7 @@
 * Rules saved from chat cards stay as the file holds them, and ``spec.yaml`` is written as a save of the same lists
   writes it.
 * A body is a client's text: every value is read in step with its length, and a refusal repeats little of it.
+* What the save itself refuses is the route's refusal, with the save's sentence, and nothing is saved.
 """
 import threading
 import time
@@ -36,6 +37,8 @@ NO_ALL_INTERNET = "This sandbox has no rule for all internet access; add the web
 class _On:
     """The launcher's host routes, as a sandbox that is on answers the page."""
 
+    spec_module, refusal = S, LayoutError  # the modules this router runs, and the refusal they raise
+
     def __init__(self, tmp_path):
         self.layout = _layout(tmp_path)
         self.sup = _supervisor(tmp_path, self.layout)
@@ -63,6 +66,7 @@ class _Off:
         # A driver with a rule for all internet access, so the internet setting has two values to set.
         caps = {**self.api._capabilities(), "egress_allow_all": True}
         monkeypatch.setattr(self.api, "_capabilities", lambda spec=None: caps)
+        self.spec_module, self.refusal = self.api._spec, self.api._layout.LayoutError
         self.app = FastAPI()
         self.app.include_router(self.api.router, prefix="/api/plugins/openshell")
         self.client, self.layout = TestClient(self.app), current_profile()
@@ -349,6 +353,38 @@ def test_the_file_is_written_as_a_save_of_the_same_lists_writes_it(tmp_path, fak
     assert "policy:" in text and "203.0.113.4/32" in text and "203.0.113.1/32" not in text
     if form == "policy":
         assert "private" in text and WIKI["name"] in text
+
+
+# -- a refusal that comes from the save ------------------------------------------------------------------------------
+
+OWN_RULE = "spec.yaml has its own rule for 203.0.113.4:8443; edit it there."
+
+
+@pytest.mark.parametrize("path, change", [
+    ("network", {"add": NAMED}), ("network", {"remove": A}), ("network", {"set": {"egress": "allow"}}),
+    ("folders", {"add": "named"}), ("folders", {"remove": "kept"}), ("folders", {"set": "kept"}),
+])
+def test_what_the_save_refuses_is_the_routes_refusal_and_nothing_is_saved(router, fake_home, monkeypatch, path, change):  # noqa: F811
+    dirs = dict(zip(("kept", "named"), _dirs(fake_home, "kept", "named")))
+    body = change if path == "network" else {kind: {"path": dirs[name], "access": "rw"} for kind, name in change.items()}
+    router.seed(network={"egress": "deny", "allow": [A]}, folders=[{"path": dirs["kept"], "access": "ro"}])
+    before, held = router.layout.spec_path.read_bytes(), S.load_spec(router.layout)
+    save = router.spec_module.save_spec
+
+    def refuse(layout, spec):
+        raise router.refusal(OWN_RULE)  # the save's own check of the document, after the body was read
+
+    monkeypatch.setattr(router.spec_module, "save_spec", refuse)
+    try:
+        assert router.put(path, body) == (422, {"detail": OWN_RULE})
+    finally:
+        monkeypatch.setattr(router.spec_module, "save_spec", save)
+    assert router.layout.spec_path.read_bytes() == before
+    assert not list(router.layout.spec_path.parent.glob("*.tmp"))
+    if isinstance(router, _On):  # the launcher holds what the file holds
+        assert (router.sup.spec["folders"], S.network_policy(router.sup.spec)) == (held["folders"], S.network_policy(held))
+    _ok(router.put(path, body))  # the next edit is taken: the refusal left nothing held
+    assert router.layout.spec_path.read_bytes() != before
 
 
 # -- one writer at a time in a process --------------------------------------------------------------------------

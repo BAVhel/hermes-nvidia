@@ -2169,5 +2169,36 @@ try {
 } catch (error) {
   out.oneChange.foldersError = String(error && error.stack ? error.stack : error)
 }
+// A refusal that comes from the save (the route's 422 with its sentence): the Add dialog's confirm fails with that
+// sentence. The confirm dialog is handed the same call, and shows what it throws.
+try {
+  const sentence = 'spec.yaml has its own rule for new.example:443; edit it there.'
+  const words = P.errorText(new Error(`422: ${JSON.stringify({ detail: sentence })}`))
+  const refuse = async () => {
+    throw new Error(words)
+  }
+  const asked = []
+  const tree = P.NetworkSection({
+    config: { network: { egress: 'deny', allow: [] }, endpoints: [], capabilities: {} },
+    status: {},
+    send: refuse,
+    sendQuietly: refuse,
+    pending: false,
+    ask: dialog => asked.push(dialog)
+  })
+  deep(tree, 'AddButton')[0].props.onClick()
+  const confirm = asked[0].next({ host: 'new.example', port: 443 })
+  log.length = 0
+  const outcome = await confirm.run().then(() => 'done', error => error.message)
+  const drawn = P.Dialogs({ dialog: confirm, setDialog: () => {}, send: refuse })
+  out.oneChange.refused = {
+    words,
+    outcome,
+    notices: log.filter(entry => 'notify' in entry).length,
+    dialog: { type: drawn.type, open: drawn.props.open, confirmIsTheCall: drawn.props.onConfirm === confirm.run }
+  }
+} catch (error) {
+  out.oneChange.refusedError = String(error && error.stack ? error.stack : error)
+}
 
 process.stdout.write(JSON.stringify(out))

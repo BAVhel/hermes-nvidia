@@ -526,7 +526,7 @@ def _start(layout, *, handback_answer: Optional[str] = None, handback_seen: Opti
     marked here."""
     from .driver import DriverUnavailable
     from .layout import LayoutError, remove_legacy_secret_copies
-    from .spec import ensure_token, free_loopback_port, load_spec, network_policy, save_spec
+    from .spec import ensure_token, free_loopback_port, load_to_change, network_policy, save_changes
 
     avail = availability(layout, refresh=True)  # the page's answer may be a minute old: check the host again
     if not avail["available"]:
@@ -546,7 +546,7 @@ def _start(layout, *, handback_answer: Optional[str] = None, handback_seen: Opti
     if make_driver is None:
         from ..launcher_cli import make_driver
     try:
-        spec = load_spec(layout)
+        spec, read = load_to_change(layout)
         spec["port"] = spec.get("port") or free_loopback_port()
         network_policy(spec)
         driver = make_driver(spec)
@@ -557,7 +557,9 @@ def _start(layout, *, handback_answer: Optional[str] = None, handback_seen: Opti
     drop_leftover(layout, driver)
     # Before anything is saved, pinned or recorded: what the last sandbox session left without an answer.
     handed_back = previous_session(layout, handback_answer, seen=handback_seen)
-    save_spec(layout, spec)  # only once the driver passed preflight
+    # Only once the driver passed preflight, and only what this switch-on set: what another writer saved since the
+    # read above stays.
+    spec = save_changes(layout, read, spec)
     if blocked:
         note_internet_blocked(layout)
         note = " ".join(filter(None, [note, ALL_INTERNET_SET_BLOCKED]))

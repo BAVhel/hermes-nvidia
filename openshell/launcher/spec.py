@@ -471,6 +471,30 @@ def update_spec(layout: ProfileLayout, **changes) -> dict:
     return edit_spec(layout, lambda spec: changes)
 
 
+def load_to_change(layout: ProfileLayout) -> tuple[dict, dict]:
+    """The saved spec twice: one for a command to change, and one kept as it was read, for ``save_changes``."""
+    spec = load_spec(layout)
+    return spec, copy.deepcopy(spec)
+
+
+def save_changes(layout: ProfileLayout, read: dict, spec: dict) -> dict:
+    """Save what a command changed in *spec* since it read the spec as *read*, into the spec the file holds at
+    this moment; returns the new spec, read back.
+
+    A command that checks this computer between its read and its save holds its copy for seconds. Only the keys
+    the command set are written, so what another writer saved meanwhile stays. A changed internet setting is set
+    in the saved network, whose destinations and rules stay as the file holds them."""
+    def changes(saved: dict) -> dict:
+        out = {key: value for key, value in spec.items()
+               if key not in ("network", "policy") and value != read.get(key)}
+        egress = network_policy(spec)["egress"]
+        if egress != network_policy(read)["egress"]:
+            out["network"] = {**network_policy(saved), "egress": egress}
+        return out
+
+    return edit_spec(layout, changes)
+
+
 def edit_folders(layout: ProfileLayout, body) -> dict:
     """One folder change from the settings page, applied to the folder list the saved spec holds at this moment
     (``changed_folders``). Both routers answer a ``PUT folders`` with this."""

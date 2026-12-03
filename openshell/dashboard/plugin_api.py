@@ -253,13 +253,18 @@ def remove_grant(body: Any = Body(None)) -> dict:
     kind, scope, target = ((gid or "").split(":", 2) + ["", "", ""])[:3]
     if (kind, scope) != ("network", "always"):
         raise HTTPException(status_code=404, detail="No such grant.")
-    net = _spec.network_policy(_spec.load_spec(layout))
-    # One website, or a tool category (``tool:<id>``). Nothing runs: the saved policy changes and that is all.
-    approved = cards.without_grant(net.get("approved") or {}, target)
-    if approved is None:
-        raise HTTPException(status_code=404, detail="No such grant.")
-    new = {**net, "approved": approved} if approved else {k: v for k, v in net.items() if k != "approved"}
-    _edit(lambda: _spec.update_spec(layout, network=new))
+
+    def without(spec: dict) -> dict:
+        # One website, or a tool category (``tool:<id>``). Nothing runs: the saved policy changes and that is all.
+        # The rules are read inside the write, so a destination a page edit saved a moment before stays.
+        net = _spec.network_policy(spec)
+        approved = cards.without_grant(net.get("approved") or {}, target)
+        if approved is None:
+            raise HTTPException(status_code=404, detail="No such grant.")
+        return {"network": {**net, "approved": approved} if approved
+                else {k: v for k, v in net.items() if k != "approved"}}
+
+    _edit(lambda: _spec.edit_spec(layout, without))
     _view.forget_providers(layout)  # a sign-in's row says where it is used: one address fewer now
     return grants()
 

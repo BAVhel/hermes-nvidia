@@ -163,8 +163,8 @@ def _cmd_serve(args) -> int:
 
     from .launcher.driver import DriverUnavailable
     from .launcher.layout import LayoutError, current_profile
-    from .launcher.spec import (NO_ALL_INTERNET, ensure_token, free_loopback_port, load_spec, network_policy,
-                                parse_folder_arg, save_spec)
+    from .launcher.spec import (NO_ALL_INTERNET, ensure_token, free_loopback_port, load_to_change, network_policy,
+                                parse_folder_arg, save_changes)
     from .launcher.switch import ALL_INTERNET_SET_BLOCKED, block_all_internet, note_internet_blocked
 
     try:
@@ -189,7 +189,7 @@ def _cmd_serve(args) -> int:
                     name=layout.name, profile=_profile_flag(layout)), end="", flush=True)
                 return 0
         first_run = not layout.spec_path.exists()
-        spec = load_spec(layout)
+        spec, read = load_to_change(layout)
         if args.folder is not None:
             spec["folders"] = [parse_folder_arg(raw, layout) for raw in args.folder]
         elif first_run:
@@ -216,7 +216,9 @@ def _cmd_serve(args) -> int:
         # The same setting, found saved: the sandbox starts as blocked, and this start says so.
         blocked = block_all_internet(spec, driver)
         driver.preflight()
-        save_spec(layout, spec)  # only once the driver passed preflight: a refused path is never saved
+        # Only once the driver passed preflight: a refused path is never saved. Only what this command set is
+        # written, so what another writer saved since the read above stays, and the launcher starts with it.
+        spec = save_changes(layout, read, spec)
         if blocked:
             note_internet_blocked(layout)
             print(f"hermes sandbox: {ALL_INTERNET_SET_BLOCKED}", file=sys.stderr, flush=True)
