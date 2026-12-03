@@ -25,8 +25,7 @@ hermes sandbox runtime status | install [--build-dir DIR] | remove
 - `-p NAME` names the profile. Without it, a command acts on the active profile.
 - The commands print JSON on stdout unless a section says otherwise.
 - A failure prints `hermes sandbox: <reason>` on stderr.
-- A profile named `runtime` can't be sandboxed: `openshell/runtime` in the Hermes data folder
-  holds the installed OpenShell.
+- A profile named `runtime` can't be sandboxed.
 
 ## Exit statuses
 
@@ -78,9 +77,8 @@ itself. See [How it works](how-it-works.md#what-turning-on-does).
 Turns the sandbox off: stops the launcher and its sandbox, removes its login service and unmarks
 the profile.
 
-When no launcher answers, `off` stops the login service, waits until the launcher has ended and
-asks the gateway to delete the profile's sandbox. It unmarks the profile only after the launcher
-has ended and that sandbox is gone from the gateway.
+When no launcher answers, `off` does the work itself. See
+[How it works](how-it-works.md#what-turning-off-does).
 
 When the launcher is switching the profile off for another command, or has done so a moment ago,
 `off` waits until that launcher has ended and then finishes what is left.
@@ -166,9 +164,6 @@ on. The check reads and probes only. It installs and starts nothing.
 | `providers_error` | Why the providers could not be read |
 | `programs` | Windows only: the `wxc-exec` and the shell the launcher uses. See [Set up Windows](setup-windows.md#see-which-files-are-used). |
 
-The exit status is 0 when ready, 1 when this computer cannot run the sandbox, and 2 when it can
-but the switch is refused for this profile.
-
 ## serve
 
 Starts the sandboxed backend and its proxy in the foreground.
@@ -204,8 +199,7 @@ Point a client at `http://127.0.0.1:N` with the token stored in the file `serve`
   `--revert`, `--keep` and `--move-keys`.
 - On a profile's first `serve` without `--folder`, the command creates a folder named `Hermes` in
   your home folder and gives the sandbox read & write access to it.
-- A foreground `serve` is the only way to sandbox the default profile. It does not mark the
-  profile as run elsewhere.
+- A foreground `serve` is the only way to sandbox the default profile.
 
 ## policy and stop
 

@@ -82,14 +82,6 @@ Each field is explained by a comment key beside it (`_comment`, `_version`, `_fe
 | `windows_programs` | Windows only: MXC's `wxc-exec` (the npm package by its integrity value, the file for each architecture by sha256, and its publisher) and the sandbox's shell, busybox-w32 (the file for each architecture by its address and sha256) |
 | `base_image` | The Linux base image's repository name and its base, by digest |
 
-Facts about the Windows package that the pin records:
-
-- The plugin reads what the Windows build can do from the pin's `features` list, never from the
-  version number.
-- The programs carry the C runtime and Z3 inside them, so the package needs no Microsoft Visual
-  C++ Redistributable.
-- The release is at `github.com/ai-openshell/openshell`.
-
 When a pin's version changes, update the versions these pages name: [Install](install.md),
 [Set up Windows](setup-windows.md) and this page.
 
@@ -105,5 +97,4 @@ The plugin needs Hermes core and desktop support for a profile that runs elsewhe
 | On Linux: `security.fake_ip_ranges` and `terminal.env_passthrough` read from the managed scope | Hermes core. See [Programs inside the sandbox](inside-the-sandbox.md#linux-web-tools-and-execute_code). |
 | On Windows: `HERMES_INSTALL_STATE_DIR`, which names the folder Hermes in the sandbox keeps its install state in | Hermes core |
 
-How to get a Hermes build that has them is in
-[Install](install.md#get-a-hermes-build-with-sandbox-support).
+Hermes v0.23.6 and newer have them. See [Install Hermes](install.md#install-hermes).

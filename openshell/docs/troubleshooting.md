@@ -45,9 +45,10 @@ The Sandbox page says why, with **Check again**.
 |---|---|
 | "The sandbox didn't start within 240 seconds." | Turn the switch on again. On Windows, run `hermes -p <profile> sandbox runtime install` first if the sandbox's programs are not installed yet |
 | "The sandbox didn't finish starting. Turn it on again." | Turn the switch on again. Hermes was restarted while the sandbox was starting |
+| "... openshell sandbox create --name failed (1): ..." | If the destinations hold an IP address or a range, see [Known issues](known-issues.md#an-ip-address-on-a-port-that-another-destination-uses) |
 
-In both cases the plugin has stopped the launcher and removed the login service, and the profile
-runs on the host.
+In the first two cases the plugin has stopped the launcher and removed the login service, and the
+profile runs on the host.
 
 ### Other reasons
 
@@ -56,7 +57,8 @@ runs on the host.
 | "Not supported on macOS yet." | Use Windows 11 or Linux |
 | "Not available for the default profile yet." | Use another profile |
 | "Not available for a profile named runtime." | Use another profile |
-| "Needs a newer version of Hermes." or "Needs a newer version of the desktop app." | [Get a Hermes build with sandbox support](install.md#get-a-hermes-build-with-sandbox-support) |
+| "Needs a newer version of Hermes." | Run `hermes update` |
+| "Needs a newer version of the desktop app." | See [Install Hermes](install.md#install-hermes) |
 | "Couldn't check this computer." | Check again |
 | A reason about a key, a provider, a sign-in or a file that can't be read | See [What keeps the switch off](credentials.md#what-keeps-the-switch-off) |
 
@@ -64,14 +66,8 @@ runs on the host.
 
 On Windows the plugin installs MXC's `wxc-exec.exe` and the sandbox's shell itself
 (see [Set up Windows](setup-windows.md#mxc-and-the-sandboxs-shell)).
-When that fails, the message shows in one of three places:
-
-- `sandbox runtime install` prints `hermes sandbox: <message>` and exits with status 1.
-- A switch-on shows the message as the reason the switch did not turn on, for either program.
-  On the Sandbox page it is a notice that stays until you close it, also after a later switch-on
-  worked.
-- A later sandbox start that finds the shell gone and cannot install it again shows the message
-  as the sandbox's start error.
+When that fails, `sandbox runtime install`, the switch-on or a later sandbox start shows the
+message. On the Sandbox page it is a notice that stays until you close it.
 
 | The message says | When | What to do |
 |---|---|---|
@@ -85,10 +81,6 @@ When that fails, the message shows in one of three places:
 | "the MXC package has ...; refused", "... is built for ..., but this PC is ...; refused", "... is not a Windows program; refused" | The package or file is not laid out as the pinned one. This cannot happen with the pinned package. | Report it |
 | "this version of the plugin pins no wxc-exec for Windows" (or `busybox`), "the pin of ... must name ..." | The plugin's `runtime/pins.json` is damaged | Reinstall the plugin: run its install command with `--force` |
 | "busybox not found at ..." | The profile's saved `--busybox` names a file that is gone | Give `sandbox serve` a `--busybox` that exists, or remove `busybox:` from `openshell\<profile>\spec.yaml` |
-
-When Windows cannot run the signature check at all, the install continues on the pinned sha256
-checksums and writes one line to the launcher's log. That is the rule for OpenShell's own programs
-too.
 
 ## The sandbox isn't answering
 
@@ -158,7 +150,7 @@ Set the profile's name in the first line.
 Windows (PowerShell):
 
 ```powershell
-$h = "$env:LOCALAPPDATA\hermes"; $p = 'sbtest'; $out = "$env:USERPROFILE\Desktop\openshell-beta-logs"
+$h = "$env:LOCALAPPDATA\hermes"; $p = 'work'; $out = "$env:USERPROFILE\Desktop\openshell-logs"
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item "$h\openshell\$p\*.log*", "$h\openshell\$p\cards.jsonl" $out -ErrorAction SilentlyContinue
 Copy-Item -Recurse "$h\openshell\runtime\gateway\logs", "$h\openshell\runtime\gateway\ocsf" $out -ErrorAction SilentlyContinue
@@ -170,7 +162,7 @@ Compress-Archive -Force "$out\*" "$out.zip"
 Linux:
 
 ```bash
-h=~/.hermes; p=sbtest; out=~/openshell-beta-logs; mkdir -p "$out"
+h=~/.hermes; p=work; out=~/openshell-logs; mkdir -p "$out"
 cp "$h/openshell/$p/"*.log* "$h/openshell/$p/cards.jsonl" "$out/" 2>/dev/null
 cp -r "$h/openshell/runtime/gateway/logs" "$h/openshell/runtime/gateway/ocsf" "$out/" 2>/dev/null
 cp "$h/profiles/$p/logs/"{agent,errors}.log* "$h/logs/"{desktop,gateway}.log* "$out/" 2>/dev/null
@@ -187,7 +179,7 @@ Logs can contain your prompts, file names and site names. Read them before you s
 
 ## Report a problem
 
-Report through the channel you got this beta from, or open an issue in this repository.
+Open an issue in this repository.
 Include:
 
 - what you did, what you expected, what happened, and the time it happened;
@@ -196,12 +188,12 @@ Include:
 - the output of these four commands:
 
   ```bash
-  hermes -p sbtest sandbox check
-  hermes -p sbtest sandbox status
-  hermes -p sbtest sandbox runtime status
-  hermes -p sbtest sandbox gateway status
+  hermes -p work sandbox check
+  hermes -p work sandbox status
+  hermes -p work sandbox runtime status
+  hermes -p work sandbox gateway status
   ```
 
 - the logs, collected as shown above.
 
-Check [Known issues](known-issues.md) first: the problem may be listed there.
+Check [Known issues](known-issues.md) first.

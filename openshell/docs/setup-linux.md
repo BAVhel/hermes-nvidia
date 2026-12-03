@@ -62,7 +62,7 @@ systemctl --user status --no-pager | head -3
 - In WSL2, systemd must be on. `/etc/wsl.conf` needs a `[boot]` section with `systemd=true`.
   Then run `wsl --shutdown` from Windows and reopen the distribution.
 
-Go on with [Install](install.md#get-a-hermes-build-with-sandbox-support).
+Go on with [Install Hermes](install.md#install-hermes).
 
 ## Remove the images
 

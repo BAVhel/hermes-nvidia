@@ -11,13 +11,12 @@ The sandbox reaches only the folders and websites you allowed.
 
 The plugin is in beta. Its limits and open problems are in [Known issues](docs/known-issues.md).
 
-| Platform | Isolation | Status |
-|---|---|---|
-| Windows 11 x64 | Microsoft MXC process containers | Tested |
-| Windows 11 on Arm64 | Microsoft MXC process containers | Not yet run on hardware |
-| Linux x86_64 | Docker | Tested on Ubuntu 26.04, and on Ubuntu 24.04 in WSL2 |
-| Linux aarch64 | Docker | Built, not yet run on hardware |
-| macOS | | Not supported |
+The plugin supports Windows 11 and Linux, on x64 and arm64. macOS is not supported.
+
+| Platform | Isolation |
+|---|---|
+| Windows 11 | Microsoft MXC process containers |
+| Linux | Docker |
 
 ## Requirements
 
@@ -25,32 +24,30 @@ The plugin is in beta. Its limits and open problems are in [Known issues](docs/k
   [Set up Windows](docs/setup-windows.md).
 - **Linux:** x86_64 or aarch64 with glibc, Linux 6.2 or newer, Docker and a systemd user session.
   See [Set up Linux](docs/setup-linux.md).
-- **Hermes:** a build that has the sandbox support. See
-  [Get a Hermes build](docs/install.md#get-a-hermes-build-with-sandbox-support).
+- **Hermes:** v0.23.6 or newer. See [Install Hermes](docs/install.md#install-hermes).
 - **A profile** other than the default one, with a model whose context is at least 64K tokens.
 
 ## Quickstart
 
-1. Get the Hermes build and finish the setup for your system: [Install](docs/install.md).
+1. Install Hermes and finish the setup for your system: [Install](docs/install.md).
 2. Create a profile, install the plugin and OpenShell for it, and check the computer:
 
    ```bash
-   hermes profile create sbtest --clone
-   ref=$(git ls-remote https://github.com/NousResearch/hermes-nvidia refs/heads/feat/openshell | cut -f1)
-   hermes -p sbtest plugins install NousResearch/hermes-nvidia/openshell --ref "$ref" --enable
-   hermes -p sbtest sandbox runtime install
-   hermes -p sbtest sandbox check
+   hermes profile create work --clone
+   hermes -p work plugins install NousResearch/hermes-nvidia/openshell --enable
+   hermes -p work sandbox runtime install
+   hermes -p work sandbox check
    ```
 
 3. Turn the sandbox on, look at it, and turn it off:
 
    ```bash
-   hermes -p sbtest sandbox on
-   hermes -p sbtest sandbox status
-   hermes -p sbtest sandbox off
+   hermes -p work sandbox on
+   hermes -p work sandbox status
+   hermes -p work sandbox off
    ```
 
-Step 2 in PowerShell is in [Install the plugin](docs/install.md#install-the-plugin).
+The commands are the same in PowerShell and in a Linux shell.
 For the desktop's Sandbox page, also
 [turn on the plugin in the desktop](docs/install.md#turn-on-the-plugin-in-the-desktop).
 Then follow [Use the sandbox](docs/using.md).
@@ -90,7 +87,7 @@ More in [How it works](docs/how-it-works.md).
 
 | Page | What it is for |
 |---|---|
-| [Install](docs/install.md) | Get the Hermes build, install the plugin, check, update, uninstall |
+| [Install](docs/install.md) | Install Hermes and the plugin, check, update, uninstall |
 | [Set up Windows](docs/setup-windows.md) | Windows version, MXC and the sandbox's shell |
 | [Set up Linux](docs/setup-linux.md) | Kernel, Docker and the systemd user session |
 | [Use the sandbox](docs/using.md) | Turn it on and off, add folders, allow websites |
@@ -106,7 +103,6 @@ More in [How it works](docs/how-it-works.md).
 | [Security](docs/security.md) | What the sandbox protects, what it does not, telemetry |
 | [Troubleshooting](docs/troubleshooting.md) | Refusals, logs, reporting a problem |
 | [Known issues](docs/known-issues.md) | Limits and open problems in this beta |
-| [Beta testing](docs/beta-testing.md) | What testers should try and how to report |
 | [Development](docs/development.md) | Code layout, tests, changing a pin |
 
 ## Tests

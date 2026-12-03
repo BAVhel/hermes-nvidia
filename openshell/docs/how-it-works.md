@@ -31,8 +31,6 @@ The order makes a half-finished switch fail closed.
    and starts the launcher as a login service.
 4. The plugin waits until the launcher answers and its sandbox runs.
    A failure up to here undoes step 3. Nothing was marked.
-   The Sandbox page asks for the result in short requests while it waits.
-   If the page stops asking, the plugin undoes step 3 in the same way.
 5. The plugin marks the profile as run elsewhere, last, in the request that tells the page the
    sandbox runs. From then on the host refuses to run it.
 6. The desktop routes the profile to the launcher.
@@ -41,9 +39,6 @@ The command or the app that is switching on can end between steps 3 and 5: a clo
 Hermes that quits, a power loss. The launcher then undoes step 3 itself: it marks the profile,
 stops the sandbox, removes its login service and clears the marker.
 After a power loss it does that at the next login and starts no sandbox.
-
-The launcher also stops the sandbox of a profile that was switched on and whose marker is gone.
-It puts nothing back then: the next switch-on lists what the sandbox changed and asks.
 
 ## What turning off does
 
@@ -66,26 +61,12 @@ When no launcher answers, that command stops the login service, waits until the 
 ended and asks the gateway to delete the profile's sandbox. It clears the marker only after both.
 Another profile's sandbox on the same gateway keeps running.
 
-A launcher holds a lock on `openshell/<profile>/launcher.lock` for as long as its process runs.
-The command takes that lock to know that the launcher has ended, so it does not need the
-launcher's state file.
-
-A launcher that has switched its profile off stays up for about 5 seconds.
-A `sandbox off` that comes in that time, or while the launcher is still switching off, does not
-ask the launcher a second time: it waits until the launcher has ended and finishes what is left.
-
-A launcher that finds its profile unmarked and its login service's definition gone, and has no
-sandbox left to end, marks nothing and ends.
-While its sandbox runs or is not known to be gone, it marks the profile, ends the sandbox and
-clears the marker.
-
 ## The launcher's proxy
 
 - The proxy listens on `127.0.0.1` only.
 - It authenticates callers with an outer token. That token never enters the sandbox: the proxy
   strips it from every forwarded header and query string and puts an inner token in its place.
 - The inner token, which the sandbox holds, never authenticates at the proxy.
-- Each client connection carries one request.
 - The plugin's own routes (`/api/plugins/openshell/*`) and the Keys page's writes are answered on
   the host before anything is forwarded.
 - The chat socket is relayed frame by frame. Frames from the sandbox that claim to be a launcher
@@ -101,21 +82,9 @@ All sandboxed profiles of a Hermes installation share one private OpenShell gate
 - It is removed when the last profile is switched off.
 
 Each profile has one sandbox on the gateway, under a name of its own.
-A profile name of 11 characters or fewer, made of letters, digits and single hyphens between them,
-gives `hermes-<profile>`.
-Any other name gives a short form with a digest, such as `hermes-dx-rch47x6qy` for `d_x`.
 
 `hermes sandbox gateway status` shows it, and `hermes sandbox gateway remove` removes it.
-Its files are in `openshell/runtime/gateway/` in the Hermes data folder:
-
-| Entry | Holds |
-|---|---|
-| `gateway.json`, `gateway.toml` | The gateway's name, port and configuration |
-| `pki/` | The generated certificate authority, server and client certificates |
-| `state/`, `data/`, `xdg-config/` | The gateway's own database and settings |
-| `cli/`, `cli-state/` | The registration and client certificate the launcher uses |
-| `service/` | What the login service runs |
-| `logs/`, `ocsf/` | The gateway's log and its audit log |
+Its files are in `openshell/runtime/gateway/` in the Hermes data folder.
 
 ## The sandbox on each system
 
@@ -126,16 +95,15 @@ Its files are in `openshell/runtime/gateway/` in the Hermes data folder:
 | The profile folder and your folders | Granted at their real paths | Mounted at their host paths |
 | The shell | busybox-w32, because Git Bash can't start inside MXC | The base image's shell |
 | How credential files are hidden | MXC denied paths | Empty read-only mounts |
-| How the audit is kept | The launcher polls the driver's events | The driver follows the supervisor's records |
 
 ## Inside the sandbox
 
-| Piece | File | What it does |
-|---|---|---|
-| Start-up step | `inside/standin.py` | Writes the stand-in sign-in files before Hermes starts. See [Provider sign-ins](sign-ins.md). |
-| Tool-result hook | `sandbox_hook.py` | When a tool result shows a refusal, tells the launcher and waits for your answer to the card, so the card resolves in the same turn |
-| Terminal backend (Windows) | `busybox_env.py` | Runs the terminal and file tools on busybox-w32 |
-| Loopback names (Windows) | `loopback_env.py` | Lists `127.0.0.1`, `localhost` and `::1` in `NO_PROXY` |
+- A start-up step writes the stand-in sign-in files before Hermes starts. See
+  [Provider sign-ins](sign-ins.md).
+- A tool-result hook tells the launcher when a tool result shows a refusal, and waits for your
+  answer to the card, so the card resolves in the same turn.
+- On Windows, a terminal backend runs the terminal and file tools on busybox-w32, and
+  `127.0.0.1`, `localhost` and `::1` are listed in `NO_PROXY`.
 
 What differs for programs that run inside is in
 [Programs inside the sandbox](inside-the-sandbox.md).
@@ -144,17 +112,12 @@ What differs for programs that run inside is in
 
 The profile's credential files stay hidden from the sandbox, whether or not they exist yet.
 
-Copies of them at the top of the profile folder are hidden too, by their names: what Hermes's own
-writers leave (`.env.bak-<stamp>`), and what an editor or a person leaves beside the keys file or
-the sign-in file (`.env.save`, `.env.swp`, `.env~`, `auth.json.bak`).
-
 The sign-in files `auth.json` and `.anthropic_oauth.json` are hidden the same way, unless the
 profile is signed in to a provider the sandbox can use. See [Provider sign-ins](sign-ins.md).
 
 ### On Windows
 
-- The launcher lists the files as MXC denied paths (`driver_config.mxc.denied_paths`).
-- Every hidden path sits directly under a folder the sandbox cannot rename.
+- The launcher lists the files as MXC denied paths.
 - The launcher refuses to start while a credential file exists below a folder the sandbox writes,
   because renaming that folder would expose the file.
 - When Hermes keeps its secret-manager caches at the top of the profile folder, the launcher
@@ -177,15 +140,10 @@ profile is signed in to a provider the sandbox can use. See [Provider sign-ins](
 
 ### A copy that appears while the sandbox is on
 
-What a sandbox may not read is fixed when it starts.
-The launcher therefore looks at the top of the profile folder about once a second.
-
-When a copy of a credential file appears there while the sandbox is on (for example
-`.env.bak-<stamp>`, or `.env.save` and `.env.swp` from an editor), the launcher restarts the
-sandbox, so that the sandbox cannot read the copy.
-
-The page then says "Restarting the sandbox to hide" and the file's name.
-Until that restart is done, the sandbox can read the copy.
+What a sandbox may not read is fixed when it starts. When a copy of a credential file appears at
+the top of the profile folder while the sandbox is on (`.env.bak-<stamp>`, `.env.save`,
+`.env.swp`), the launcher restarts the sandbox. The page then says "Restarting the sandbox to
+hide" and the file's name. Until that restart is done, the sandbox can read the copy.
 
 ## Host-only state
 

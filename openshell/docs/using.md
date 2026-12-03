@@ -10,26 +10,20 @@ websites.
    The page first checks that the computer can run the sandbox.
    If it can't, the page says why and the switch stays off.
 3. Flip the switch and confirm.
-   The desktop asks "Let the openshell plugin run the “sbtest” profile?"; choose
+   The desktop asks "Let the openshell plugin run the “work” profile?"; choose
    **Switch to openshell**.
 4. Wait for the page to go from "Starting sandbox…" to **Running**.
    Most starts take 10 to 25 seconds. The page waits up to 4 minutes for a slow one.
    The status bar then shows **Sandboxed**.
 
-The switch does not turn on for the default profile yet.
+The switch does not turn on for the default profile.
 Other reasons the switch stays off are in
 [Troubleshooting](troubleshooting.md#the-switch-does-not-turn-on) and
 [API keys and providers](credentials.md#what-keeps-the-switch-off).
 
-What the switch does:
-
-1. The plugin starts the profile's launcher as a per-user login service (Task Scheduler on
-   Windows, `systemd --user` on Linux). The launcher starts the sandbox.
-2. The plugin marks the profile as run elsewhere, so the host stops running it.
-3. The desktop routes the profile to the launcher.
-
-Because the launcher is a login service, the sandbox starts again after you sign in, until you
-switch it off.
+The switch starts the profile's launcher as a per-user login service (Task Scheduler on Windows,
+`systemd --user` on Linux), so the sandbox starts again after you sign in, until you switch it
+off. The steps are in [How it works](how-it-works.md#what-turning-on-does).
 
 If the window is closed before the sandbox runs, the plugin undoes the start, and the profile
 keeps running on the host.
@@ -40,16 +34,15 @@ keeps running on the host.
 2. If the page lists changes under "Changed in the sandbox", answer the list.
    See [Review changes at switch-off](switching-off.md).
 
-Turning off stops the sandbox, removes the login service and clears the marker.
-The desktop then routes the profile back to the host, and the profile runs there again with its
-keys and chat history.
+Turning off stops the sandbox. The profile then runs on the host again, with its keys and chat
+history.
 
 ## Use a terminal instead
 
 ```bash
-hermes -p sbtest sandbox on
-hermes -p sbtest sandbox status
-hermes -p sbtest sandbox off
+hermes -p work sandbox on
+hermes -p work sandbox status
+hermes -p work sandbox off
 ```
 
 > [!NOTE]
@@ -57,7 +50,7 @@ hermes -p sbtest sandbox off
 > [Known issues](known-issues.md#sandbox-on-from-a-terminal-while-the-desktop-shows-the-profile).
 
 While the sandbox is on, Hermes refuses to run the profile on the host.
-`hermes -p sbtest chat`, for example, says that the profile runs elsewhere.
+`hermes -p work chat`, for example, says that the profile runs elsewhere.
 
 All commands and flags are in the [command reference](cli.md).
 
@@ -93,9 +86,8 @@ The page refuses these folders:
   `\\server\share`, a mapped network drive, every other path that starts with `\\`, and a path
   through a link that leads to one of these.
 
-A folder is refused under every name it has, also when the path leads to it through a link or a
-junction. `--folder`, a folder a card asks for and the folders saved in the profile's settings are
-checked the same way, the saved ones at every start.
+A folder is refused under every name it has, also through a link or a junction. `--folder`, a
+folder a card asks for and the folders saved in the profile's settings are checked the same way.
 
 The agent can also ask for a folder during a chat. See [Approval cards](cards.md).
 
@@ -103,6 +95,8 @@ The agent can also ask for a folder during a chat. See [Approval cards](cards.md
 
 1. On the Sandbox page, choose **Add destination…**.
 2. Enter a hostname or an address range (CIDR), and a port.
+   An IP address or a range needs a port that no other destination uses: see
+   [Known issues](known-issues.md#an-ip-address-on-a-port-that-another-destination-uses).
 3. Confirm.
 
 A destination you add on the page is open for Hermes's interpreter.
@@ -138,24 +132,17 @@ On Windows, MXC lets the sandbox reach every port on the computer's own addresse
 included. The Sandbox page says so: "Services on this computer are always reachable from the
 sandbox."
 
-- Only run local services that check who calls them.
-- Programs in the sandbox reach those services at `127.0.0.1` or `localhost` directly.
-  Every other address goes through the sandbox's proxy and the allowed destinations.
-
+Only run local services that check who calls them.
 See [Security](security.md#services-on-this-computer-windows).
 
 ## Usage data shared with Nous
 
 A profile can share usage data with Nous. That is the answer to Hermes's "Help improve Hermes?"
-question, and `hermes -p sbtest setup telemetry` changes it.
+question, and `hermes -p work setup telemetry` changes it.
 
 While sharing is on, the launcher keeps one destination open by itself:
 `telemetry.nousresearch.com` on port 443.
 
-- The page lists it under **Allowed destinations** with "Usage data this profile shares with
-  Nous". It has no **Remove** button.
-- It is open for Hermes's interpreter only. Another program the agent runs, `curl` for example,
-  is still refused for that host and raises the usual website card.
-- It is removed when you turn sharing off.
-
-The details are in [Security](security.md#usage-data-shared-with-nous).
+The page lists it under **Allowed destinations** with "Usage data this profile shares with
+Nous". It has no **Remove** button.
+Who can use it and when it goes are in [Security](security.md#usage-data-shared-with-nous).

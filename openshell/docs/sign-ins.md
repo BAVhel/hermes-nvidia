@@ -8,13 +8,11 @@ happens to the sign-in while the sandbox is on.
 A profile that is signed in to one of these providers runs in the sandbox under the same
 provider:
 
-| Provider | Status |
-|---|---|
-| Nous Portal | Tested on Windows and Linux |
-| OpenAI Codex | Tested on Linux |
-| xAI | Not yet run against the provider |
-| MiniMax | Not yet run against the provider |
-| Anthropic (Hermes's own sign-in) | Not yet run against the provider |
+- Nous Portal
+- OpenAI Codex
+- xAI
+- MiniMax
+- Anthropic (Hermes's own sign-in)
 
 Providers whose sign-in cannot be used are listed in
 [API keys and providers](credentials.md#providers-that-work-in-the-sandbox).
@@ -29,7 +27,6 @@ The sandbox never gets the tokens.
 | The current token | With OpenShell, which puts it into requests to the provider's addresses |
 | What the sandbox finds under the file's name | A stand-in: the same rows, with a placeholder where each token was and no refresh grant |
 
-- A start-up step writes the stand-in before Hermes starts in the sandbox.
 - The stand-in is an ordinary file the sandbox can read and write. For a signed-in profile that
   one name is therefore not hidden. Every other credential file stays hidden.
 - A profile that is not signed in to a provider the sandbox can use gets no stand-in.
@@ -47,9 +44,7 @@ At switch-on a sign-in is used at the addresses the profile's model uses and at 
 
 ## How a sign-in is renewed
 
-The launcher renews each sign-in in its copy with Hermes's own code, ahead of the token's expiry
-and at a moment no reply is streaming. It then hands the current token to OpenShell.
-
+The launcher renews each sign-in while the sandbox is on.
 The rules and their limits are in [Sign-in renewal](sign-in-renewal.md).
 
 ## What happens at switch-off
@@ -72,23 +67,12 @@ If the launcher was stopped in between, its next start, the next switch-on or
 
 ## A sign-in shared with the default profile
 
-| Case | What happens |
-|---|---|
-| The profile uses the default profile's Nous Portal or Codex sign-in | It keeps using it. The sign-in is renewed in the default profile's store. |
-| A named profile signed in to Nous Portal on a computer whose default profile is signed in | The profile holds the same sign-in as the default profile. Hermes keeps it current through a store all profiles share, `shared/nous_auth.json` in the Hermes data folder. |
+A profile that uses the default profile's Nous Portal or Codex sign-in keeps using it. A named
+profile signed in to Nous Portal beside a signed-in default profile can end up on that profile's
+sign-in, also after the switch-off.
 
-In the second case, while the sandbox is on:
-
-- the launcher and Hermes on this computer renew the sign-in in turns through that store;
-- each takes the pair the other renewed, and neither signs the other out;
-- Hermes may then fold the profile's own copy into the default profile's sign-in.
-  The profile uses that one from then on, also after the switch-off.
-
-For its renewals the launcher writes two files outside its own folder.
-It does so with Hermes's own code and under Hermes's own locks:
-
-- the shared store, at every Nous Portal renewal;
-- the default profile's `auth.json`, for a sign-in that lives there.
+For its renewals the launcher writes two files outside its own folder:
+`shared/nous_auth.json` in the Hermes data folder and the default profile's `auth.json`.
 
 ## An expired sign-in
 

@@ -4,18 +4,15 @@ This page lists the limits and open problems of the beta, with what to do about 
 
 ## Platforms
 
-### macOS, Arm64 and aarch64
+### macOS
 
-- macOS isn't supported.
-- Windows on Arm64 and Linux aarch64 have not been run on real hardware yet.
+macOS is not supported.
 
 ### The default profile can't be switched on
 
 The switch refuses the default profile. Use another profile.
 
 ### Smart App Control (Windows)
-
-The plugin is not tested with Smart App Control on.
 
 Hermes itself has open reports of Smart App Control blocking parts of a source install:
 [hermes-agent#148950](https://github.com/NousResearch/hermes-agent/issues/148950),
@@ -28,26 +25,20 @@ The sandbox's shell, busybox-w32, is not code-signed.
 
 ### `sandbox on` from a terminal while the desktop shows the profile
 
-- `hermes -p <profile> sandbox off` in a terminal is followed by the open page, which offers
-  **Switch back**.
-- `hermes -p <profile> sandbox on` in a terminal, while the desktop shows that profile, is not.
-  The window keeps saying that the sandbox is stopping and that the backend is offline, until the
-  sandbox is switched off again.
+The open page follows `hermes -p <profile> sandbox off` from a terminal and offers **Switch back**.
+It does not follow `sandbox on` for the profile it shows: the window keeps saying that the sandbox
+is stopping and that the backend is offline, until the sandbox is switched off again.
 
 Use the page's own switch to turn the sandbox on.
 
 ### A switch-on that ended before it finished
 
 If the command or the app that is switching a sandbox on ends before the profile is marked, the
-launcher stops the sandbox and removes its login service.
+launcher stops the sandbox and removes its login service. The sandbox's changes to the settings
+and files that run on this computer are put back without a review, and its versions are kept in
+`openshell/<profile>/handback/held`.
 
-- What the sandbox changed until then among the settings and files that run on this computer is
-  put back without a review. The sandbox's versions are kept in
-  `openshell/<profile>/handback/held`.
-- If the launcher was killed in the same moment, it does this when the service manager starts it
-  again: after 5 seconds on Linux, after 1 minute on Windows, or at the next login.
-- If the sandbox cannot be stopped, the profile stays marked. Run
-  `hermes -p <profile> sandbox off`.
+If the sandbox cannot be stopped, the profile stays marked. Run `hermes -p <profile> sandbox off`.
 
 ### A switch-on that failed can leave the profile marked
 
@@ -85,18 +76,15 @@ The first restart for a folder grant in a session takes about 15 seconds longer 
 ### The first switch-on shows only "Starting sandbox…"
 
 Unless `sandbox runtime install` ran before it, the first switch-on downloads and installs the
-sandbox's programs, about 100 MB in all. Until it is done, the page and the status bar show only
-"Starting sandbox…", with no word of a download.
-
+sandbox's programs, about 100 MB in all, and the page shows only "Starting sandbox…" meanwhile.
 Wait for it, or run `hermes -p <profile> sandbox runtime install` in a terminal first.
 See [Install](install.md#install-openshell).
 
 ### A failed download leaves a long notice on the page
 
 If the PC cannot reach `registry.npmjs.org` or `frippery.org` during a switch-on, the switch turns
-itself off and the page shows a notice with the terminal's message. It names `wxc-exec.exe` or the
-shell, says it "could not be downloaded", and carries the address, the raw error and the name of an
-environment variable. The notice stays until you close it, also after a later switch-on worked.
+itself off and the page shows a notice with the terminal's message. The notice stays until you
+close it, also after a later switch-on worked.
 
 Check the connection, turn the switch on again, and close the notice yourself.
 See [Troubleshooting](troubleshooting.md#the-plugin-could-not-install-wxc-exec-or-the-shell).
@@ -171,15 +159,8 @@ raises none. A file that your own account cannot read raises none either.
 
 ### A very long command or result is read in part
 
-The plugin reads the first 32,768 characters of a command to see what it does to each path.
-A path that a longer command writes after that point is asked for as **Read only** first.
-
-A path that a call names after its first 262,144 characters, or after its first 4,096 paths, raises
-no card when the call did not fail.
-
-Of a result, the plugin reads the first 32,768 characters of the lines that say a path was refused.
-A path refused after that point raises no card and has no row in the Activity log.
-A single line longer than that is not read.
+The plugin reads the first 32,768 characters of a command and of a result's refusal lines.
+A path named after that point is asked for as **Read only** first or raises no card.
 
 ### Windows: a program that connects without the proxy
 
@@ -188,24 +169,32 @@ is refused and leaves no record. No card can come for it.
 
 A program that connects directly to one of this computer's own addresses (`127.0.0.1`, `localhost`,
 `::1`) reaches the service that listens there, and the connection leaves no record.
-[Security](security.md#services-on-this-computer-windows) says what follows for the services on
-this computer. A Linux sandbox has its own loopback addresses, so such a connection stays inside it.
+See [Security](security.md#services-on-this-computer-windows).
+
+### An IP address on a port that another destination uses
+
+An IP address or a range (`203.0.113.0/24`) added with **Add destination…** keeps the sandbox
+from starting when another destination uses its port: a website, a site allowed from a chat or
+another address. The page does not refuse the save. On Windows the notice of a failed
+**Restart** holds "network endpoint ambiguity validation failed".
+
+- While the address shows "Pending": press **Remove** on it instead of **Restart**.
+- After a switch-on that did not start: remove the address and switch on again.
+- After **Restart** the page cannot start the sandbox, and its switch does not respond. Do not
+  reload the window: a reloaded page does not offer **Switch back**.
+  1. Run `hermes -p <profile> sandbox off` in a terminal.
+  2. Two to three minutes later the page reads "The sandbox isn't answering.": press
+     **Switch back** ([Troubleshooting](troubleshooting.md#the-sandbox-isnt-answering)).
+  3. Answer the desktop's question with **Switch back**, then remove the address.
 
 ## Folders
 
 ### A link inside a folder you added
 
-The folder check looks at the folder you add and at the folders above it. It does not look inside
-the folder.
-
-- A junction or a symbolic link below the folder that points into a protected folder (your home
-  folder, the Hermes data folder, a credential folder) is not found. That holds for a link that was
-  there when you added the folder and for one made later.
-- On Windows, a program in the sandbox can make a junction in a folder it has read & write access
-  to.
-- What the sandbox reaches through such a link is decided by OpenShell's sandbox driver.
-- Before the launcher opens a path that the sandbox named, it checks that no link on the way leads
-  to another computer. A link that is changed between that check and the opening is followed.
+The folder check does not look inside a folder you add. A link or a junction below it that points
+into a protected folder (your home folder, the Hermes data folder, a credential folder) is not
+found, and on Windows a program in the sandbox can make a junction in a folder it can write.
+A link changed between the launcher's check of a path the sandbox named and its opening is followed.
 
 Add folders whose contents you know, and give **Read only** where that is enough.
 
@@ -272,8 +261,6 @@ server's address. Stop the reply and send the message again.
 
 While the sandbox is on, the Local Models page does not download, add or delete a model, and it
 does not choose a model for the profile. Each of these controls says to turn the sandbox off first.
-Hermes restarts the model server after such a change from the process that made it. Where another
-Hermes process runs the server, that would start a second server.
 
 ### Local Models page: a download started before the switch is not shown
 
@@ -292,6 +279,19 @@ Start the server or the install again on the Local Models page.
 While the sandbox is on, the page's switch does not stop a server that another Hermes process
 started. It answers "Another Hermes process owns this server, or its ownership could not be
 verified". Turn the sandbox off for this profile, then stop the server.
+
+### A model file in the profile's `models` folder moves to the shared store
+
+Hermes on this computer moves every `.gguf` file from a profile's `models` folder into the model
+store all profiles share, also while the sandbox is on: when the Local Models page is open or
+the local model server starts. A file the sandbox wrote there moves too. The review has no row
+for it, and Revert leaves it. After a session, delete any listed model that you did not add.
+
+### The sandbox reaches every route of the local model server
+
+The sandbox's placeholder for the local model server's key is good for every request to that
+server. Chat is one of them: Hermes in the sandbox can also list the server's models with their
+command lines and unload a model.
 
 ## Sign-ins
 
@@ -322,7 +322,6 @@ See [Sign-in renewal](sign-in-renewal.md#a-sign-in-that-the-provider-no-longer-r
 The launcher limits how often it asks a provider to renew a sign-in. A sign-in whose renewal was
 tried 150 times within an hour is left alone until the sandbox is turned off and on, and the page
 shows "Sign-in expired" for it.
-See [Sign-in renewal](sign-in-renewal.md#how-often-the-launcher-asks-a-provider).
 
 ## Credential files
 
@@ -335,80 +334,59 @@ do not work inside the sandbox. Use them with the sandbox off.
 
 ### A copy of a credential file that is not found
 
-- A copy made at the top of the profile folder while the sandbox is on is found within about a
-  second, and the sandbox restarts. Until that restart is done, the sandbox can read the copy.
-- `hermes update` writes such a copy when it migrates the settings: `.env.bak-` and the time.
-  Switch the sandbox off before you run `hermes update`.
-- Only the top of the profile folder is looked at. A copy in a folder below it is not found.
-- The folders Hermes itself writes copies into are hidden as a whole from the start of the
-  sandbox: `state-snapshots`, `backups` and `backend_migration`. A link or a file that appears
-  under one of these names while the sandbox is on is moved to the quarantine folder within about a
-  second, and a copy that Hermes writes in that second goes where the link leads.
-- A copy is known by its name: the file's name with something after it (`.env.save`,
-  `auth.json.bak`) or an editor's own name for it (`.env.swp`). A copy under another name, such as
-  `auth - Copy.json` or `my-keys.txt`, is not found.
-- In `config.yaml`, a secret under a name that does not say so and without a known shape is not
-  found, for example a plain string in an MCP server's `env`.
-- Under a name such as `key` or `signing_key`, a secret is found only when it looks like one. A pass
-  phrase made of words is not found there.
+While the sandbox is on, a copy of a credential file is found by its name (`.env.save`,
+`auth.json.bak`, `.env.swp`) at the top of the profile folder. The sandbox then restarts, and until
+that is done it can read the copy. `hermes update` writes such a copy: switch the sandbox off
+before you run it.
+
+Not found:
+
+- a copy under another name (`my-keys.txt`) or in a folder below the top;
+- in `config.yaml`, a secret under a name that does not say so and without a known shape, or a
+  pass phrase of words under a name such as `key`;
+- a copy that Hermes writes through a link that appears under the name `state-snapshots`,
+  `backups` or `backend_migration`, in the second before the launcher moves the link out.
+
+### A full backup written where the sandbox can read
+
+`hermes backup` puts the keys and sign-ins of every profile into one zip, with or without `-p`.
+With `--output` in the profile's folder, its workspace or a folder you added, the sandbox can read
+the zip, and the review does not list it. Leave `--output` out, or name a folder the sandbox
+cannot read.
 
 ### Linux: a credential file replaced by hand
 
-A program that renames a new file over a credential file at the top of the profile folder puts a
-plain file where the launcher's link was. Examples are an editor that saves by rename, and `mv`.
-The files concerned are `.env`, `.op.env`, `auth.json` (when it is not a stand-in) and the other
-credential files there.
-
-- The sandbox can read that file until the launcher looks again, which it does four times a
-  second. Then the file is moved to the quarantine folder and the link is put back.
-- Hermes's own writers are not affected.
+A program that renames a new file over a credential file at the top of the profile folder (an
+editor that saves by rename, `mv`) puts a plain file where the launcher's link was. The sandbox
+can read that file until the launcher looks again, four times a second. Then the file is moved
+to the quarantine folder and the link is put back.
 
 Switch the sandbox off before you edit or replace a credential file by hand.
 
-### `auth.json` that is a link of your own
-
-When `auth.json` at the top of the profile folder is your own symbolic link to a file elsewhere,
-the launcher moves the link to the quarantine folder at switch-on and puts its own under the name.
-The review at switch-off lists `auth.json` as replaced under "Always reverted", and the switch-off
-puts your link back.
-
 ### Linux: a credential store that first appears while the sandbox runs
 
-`.env`, `.op.env`, `auth.json.corrupt` and, for a profile without a sign-in the sandbox can use,
-`auth.json` are hidden even when they don't exist at the start.
+`.env`, `.op.env`, `auth.json.corrupt`, `auth.json` without a sign-in the sandbox can use, and the
+folders `state-snapshots`, `backups` and `backend_migration` are hidden even when they don't exist
+at the start. The launcher makes each absent folder, empty, and leaves it in the profile.
 
-So are the folders `state-snapshots`, `backups` and `backend_migration`. The launcher makes each
-of them that is absent, as an empty folder, and leaves it in the profile. A snapshot or a backup
-that Hermes writes there while the sandbox runs is hidden and stays where it is at switch-off.
-
-Any other credential store that does not exist when the sandbox starts and is created on this
-computer while it runs can be read inside until the sandbox stops.
-It is then moved to the quarantine folder.
-
-Create such a file with the sandbox off.
+Any other credential store created on this computer while the sandbox runs can be read inside
+until it stops, and is then moved to the quarantine folder. Create such a file with the sandbox off.
 
 ### Linux: a snapshot or backup folder removed while the sandbox runs
 
-`state-snapshots`, `backups` and `backend_migration` are hidden by a mount on the folder. A folder
-that is removed on this computer loses that mount. When it is made again, by hand or by the next
-`hermes backup --quick`, the sandbox can read it until the launcher finds it and restarts the
-sandbox, within about a second.
-
-The review at switch-off lists the folder that was made again under "Always reverted". The folder,
-with what Hermes wrote into it, is then kept in `openshell/<profile>/handback/held`.
+`state-snapshots`, `backups` and `backend_migration` are hidden by a mount, which a folder loses
+when it is removed on this computer. Made again, by hand or by `hermes backup --quick`, it can be
+read in the sandbox until the launcher finds it, within about a second, and restarts the sandbox.
+The review lists it under "Always reverted" and keeps it in `openshell/<profile>/handback/held`.
 
 Remove such a folder with the sandbox off.
 
 ### Windows: a first snapshot taken while the sandbox is on
 
-The sandbox cannot open `state-snapshots`, `backups` or `backend_migration`, whether or not the
-folder exists when the sandbox starts.
-
-A folder among them that the profile did not have at switch-on and that Hermes makes while the
-sandbox is on is listed under "Always reverted" in the review at switch-off. The folder, with the
-snapshot in it, is then kept in `openshell/<profile>/handback/held`.
-
-Take the first snapshot of a profile with the sandbox off.
+A folder among `state-snapshots`, `backups` and `backend_migration` that the profile did not have
+at switch-on and that Hermes makes while the sandbox is on is listed under "Always reverted" in
+the review. The folder, with the snapshot in it, is then kept in
+`openshell/<profile>/handback/held`. Take the first snapshot of a profile with the sandbox off.
 
 ### Windows: names and sizes
 
@@ -425,56 +403,30 @@ See [Review changes at switch-off](switching-off.md#limits).
 
 ### The files an MCP server runs
 
-The review compares the folders an MCP server runs from: the folder of its program, its `cwd`, and
-the folders its `env` lists in `PATH`, `PYTHONPATH` and `NODE_PATH`. Revert turns a server off
-whose files changed. It keeps no copy of those files and puts none back.
+The review compares the folders an MCP server, a shell hook or a cron job runs from, as
+[Review changes at switch-off](switching-off.md#what-the-review-covers) lists them. Revert turns
+such a server off and puts none of its files back. The review does not compare:
 
-A folder that an argument names is compared in two cases. One is the value of `--directory`,
-`--project`, `--cwd`, `--prefix`, `--dir` or `-C`. The other is the first argument of `python`,
-`py`, `node`, `bun` or `deno` that is no option, when it names a folder.
+- files loaded from outside those folders: a `node_modules` folder further up, data files, a
+  folder that any other argument names, a folder that no setting of a hook or a job names;
+- the packages of a virtual environment, when the server's command is its `python` or one of its
+  scripts and the server has no `cwd`;
+- a script that the server's arguments name without a folder, when the server has no `cwd`;
+- a folder that its `env` names in a setting other than `PATH`, `PYTHONPATH` and `NODE_PATH`;
+- a folder you add while the sandbox is on, until the next switch-on.
 
-The same is compared for a shell hook: the folder of each file its command names. For a cron job
-it is the job's `workdir`, and the folder of its interpreter and of its script when the job names
-them by a full path. Revert takes the hook's approval out of `shell-hooks-allowlist.json` and
-pauses the job.
+Keeping a server's code out of the folders the sandbox can write holds for all of these. Setting
+`cwd` to the server's project folder makes the review follow the two cases that name `cwd`.
 
-Revert cannot turn a shell hook off while `hooks_auto_accept` is on in `config.yaml`: Hermes then
-runs every hook without its approval. The hook's row is left as it is. The same holds for a
-Hermes that was started with `--accept-hooks` or with `HERMES_ACCEPT_HOOKS` set.
-
-The review does not compare:
-
-- files a server loads from outside those folders: a `node_modules` folder further up, data
-  files, a folder that any other argument names (the folders a filesystem server works in);
-- a folder you add while the sandbox is on, until the next switch-on;
-- files a shell hook or a cron job's script loads from a folder that no setting of the hook or
-  the job names.
-
-A folder with more than 20,000 entries, a server with more than 8 such folders, and more than
-40,000 entries or 256 MB in all are not read. The server's row then says "too many files to
-compare" at every switch-off. A server whose folder is reached through a link is a row at every
-switch-off too.
-
-A `.venv` or a `node_modules` folder beside the server is part of the server's folder and is
-compared with it, up to 20,000 entries. A larger one is a row at every switch-off.
-
-Bytecode that Python wrote beside a server's, a hook's or a job's files while the sandbox was on
-is a row of its own, "bytecode written in the sandbox". Revert moves it out and leaves the
-server, the hook or the job on. Python writes it again.
-
-A Python MCP server that runs in the sandbox from a folder it can write to writes bytecode there:
-Hermes does not hand `PYTHONDONTWRITEBYTECODE` to a server. So this row can come at a switch-off
-where nothing was edited.
-
-For a server whose program sits at the top of the profile folder, the review compares the files
-at the top of the profile and nothing below. A file Hermes itself writes there in a session
-then counts as a change.
-
-`hermes mcp test <name>` starts the server it names even while that server is turned off.
-Look at the files before you test it.
-
-A session that ended without a review is reviewed at the next switch-on.
-Until then Hermes on this computer runs what the profile holds.
+- Revert cannot turn a shell hook off while `hooks_auto_accept` is on in `config.yaml`, or in a
+  Hermes started with `--accept-hooks` or `HERMES_ACCEPT_HOOKS`. The hook's row is left as it is.
+- A server past the review's [limits](switching-off.md#limits), or whose folder is reached through
+  a link, is a row at every switch-off.
+- A Python server that runs from a folder the sandbox can write leaves the row "bytecode written in
+  the sandbox" at a switch-off where nothing was edited.
+- For a server whose program sits at the top of the profile folder, the review compares the files
+  at the top and nothing below. A file Hermes writes there counts as a change.
+- `hermes mcp test <name>` starts a server even while it is turned off. Look at its files first.
 
 ### Windows: a link that Revert cannot make again
 
@@ -485,35 +437,33 @@ names the link and its target, and you create it yourself.
 
 ### A setting saved in the instant Revert or a key move replaces the file
 
-Revert reads `config.yaml` again right before it replaces the file, so a setting another Hermes
-command saves while Revert runs stays. A save that lands in the instant between that look and the
-replacement is lost: Hermes has no lock for `config.yaml` that both commands take.
-
-The move of a key to `.env` reads `config.yaml` and `.env` again in the same way before it writes
-each, and a setting or a variable saved in that instant is lost in the same way.
-
-Reminders are edited under Hermes's own lock for `cron/jobs.json`. The same instant exists for them
-only when another command holds that lock for more than five seconds.
+A setting saved by another Hermes command in the instant Revert or a key move replaces
+`config.yaml` or `.env` is lost. Hermes has no lock that both take; for reminders it has one.
 
 ### A next run that moved within one step of its schedule
 
-The review reads the next run of a cron job against its schedule. A next run later than the recorded
-one is a row only when it lies past the next time the schedule gives from now. Up to that time the
+A next run of a cron job later than the recorded one is a row only when it lies past the next time
+the schedule gives from now, or two hours past it on a calendar schedule. Up to that time the
 review cannot tell the sandbox's move from the scheduler's own.
 
-On a calendar schedule the review allows two more hours, for a zone that moves its clock.
 A job that Hermes holds back while a provider's usage limit is reached can be listed with
 "changed (next_run_at)". Keep it, or revert it: the next run then follows the schedule again.
 
+### The run records of a cron job are not compared
+
+The review compares what a cron job runs and when. It does not compare what Hermes writes as a
+job runs: the job's state and counts in `cron/jobs.json`, and the run ledger `cron/executions.db`.
+A sandboxed agent can mark a reminder done before it ran or make a job run again after switch-off.
+What runs is the job as the review shows it. After a session, look at `hermes cron list --all`.
+
 ### Permissions that the review does not compare
 
-On Linux the review compares the permissions of scripts, hook files, programs and the folders that
-hold them. It does not compare those of `config.yaml` and `cron/jobs.json`, of env files and
-credential stores, of skills, memories and `SOUL.md`, or of the files inside an MCP server install.
-Hermes sets the permissions of the `hooks` folder itself whenever it starts, so those are not compared.
+On Linux the review compares the permission bits of scripts, hook files, programs and the folders
+that hold them. It does not compare those of `config.yaml`, `cron/jobs.json`, env files, credential
+stores, skills, memories, `SOUL.md`, the `hooks` folder or the files inside an MCP server install.
+The review and Revert do not cover access control lists or extended attributes.
 
-Revert writes `config.yaml` and `cron/jobs.json` with the permissions they had at switch-on whenever
-it changes one of them. On Windows the review compares no permissions.
+On Windows the review compares no permissions.
 
 ### A sandboxed agent can turn usage sharing on
 

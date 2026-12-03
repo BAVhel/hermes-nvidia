@@ -60,30 +60,23 @@ and the server's port.
 - With a key, the key's placeholder opens that address.
 - Without a key, the launcher opens that one port for Hermes. It opens the address the model had
   at switch-on, and no other site.
-- A server that takes no key checks no caller. What the agent runs inside the sandbox can call
-  everything that server offers on its port.
+- A server that takes no key checks no caller, and a key's placeholder is good for every request.
+  So what the agent runs inside the sandbox can call everything that server offers on its port.
 
 The Sandbox page's "Network" section shows the model's address with "Allowed".
 
 ### Local Models
 
 A model chosen on Hermes's Local Models page runs on Hermes's own model server on this computer.
-The profile's `config.yaml` can name the server's address on this computer (`127.0.0.1` and a port).
 
-A request the sandbox sends to that address does not pass OpenShell's proxy, which puts the server's
-key in place of the placeholder, and the sandbox cannot see the server's state. So the sandbox's own
-settings name an address that passes the proxy: `host.openshell.internal` and the server's port.
-
-- At every sandbox start the launcher reads the server's address and key on this computer.
-  It starts or stops the server only when you ask for it on the Local Models page.
-- The sandbox's own settings name that address. The profile's `config.yaml` is not changed.
+- At every sandbox start the launcher reads the server's address and key on this computer, and
+  the sandbox's own settings name them. The profile's `config.yaml` is not changed.
+- The launcher starts or stops the server only when you ask for it on the Local Models page.
 - The server's key stays on this computer. The sandbox gets a placeholder that is valid at the
   server's address only.
-- One server serves every local model. The model's name comes from the profile's `config.yaml`.
 
 While the sandbox is on, Hermes's Local Models page still shows this computer: the installed engine,
-the downloaded models, the server and what it has loaded. The launcher answers the page on this
-computer, because a sandbox sees none of these.
+the downloaded models, the server and what it has loaded.
 
 | On the Local Models page | While the sandbox is on |
 |---|---|
@@ -92,16 +85,10 @@ computer, because a sandbox sees none of these.
 | Choose a model for the profile | "Turn the sandbox off for this profile to choose a local model here." |
 | "Set up for me" | "Turn the sandbox off for this profile to set up local models." |
 
-A server started from the page while the sandbox is on belongs to the launcher. It stops when you
-turn the sandbox off. The page stops a server only when the launcher started it, or when the
-process that started it is gone.
-
 The engine and the server are set up from the `local_runtime` settings of the profile's
 `config.yaml`. If the sandbox changed one of them, starting the server and installing the engine
 answer "The sandbox changed this profile's local model settings. Turn the sandbox off for this
 profile and review the changes first."
-
-While the sandbox is on, the launcher looks at the server every 5 seconds.
 
 | The local model server | In the sandbox |
 |---|---|
@@ -119,12 +106,7 @@ While the server does not answer in the sandbox, the row is marked "Not running"
 ## Read the Providers section
 
 Before the switch, the Sandbox page's "Providers" section lists the profile's providers, one row
-each, with what each will do in the sandbox:
-
-- a key that stays on this computer, and where it is used;
-- a sign-in that stays signed in on this computer, and where it is used;
-- a sign-in that is needed first;
-- a provider that is not available in the sandbox, and why.
+each, with what each will do in the sandbox.
 
 | Mark on a row | Meaning |
 |---|---|
@@ -174,14 +156,9 @@ These do not keep the switch off:
 The sandbox reads `config.yaml`, so a key written there is a key the sandbox holds.
 The switch names the key and stays off.
 
-The whole file is read.
-
-- A value counts when its name can only be a credential's (`api_key`, `token`, `password`, `secret`,
-  or a name that ends in one of them), and under a key-like name (`key`, `signing_key`) when it
-  looks like a credential: 16 or more characters with a long run of mixed letters and digits, and
-  not a file path.
-- A value also counts by its shape, whatever its name: a URL with a password or a token in it, a
-  webhook URL, a command with a `Bearer` value or with `--api-key`.
+The whole file is read. A value counts by its name (`api_key`, `token`, `password`, `secret`, or a
+name that ends in one of them) or by its shape: a long run of mixed letters and digits under a
+name such as `key`, a URL with a password or a token in it, a command with a `Bearer` value.
 
 - On the Sandbox page, the bar above the tabs offers **Move to .env**.
 - In a terminal, `hermes -p <profile> sandbox on --move-keys` moves the key and turns the sandbox
@@ -223,14 +200,8 @@ When you save a key on the Sandbox page, the page says in one line what happened
 > Switch the sandbox off before you edit `.env` by hand.
 > An edit made while the sandbox is on is not picked up, and the launcher undoes it.
 
-What the launcher does with an env file that differs from its copy:
-
-- It puts the file back as it was at switch-on. It does so before every sandbox start, before the
-  keys are listed and at switch-off.
-- It keeps the other version in `openshell/<profile>/quarantine`.
-
-The keys that the Sandbox page and the desktop's Keys page list and reveal are the ones in the
-launcher's copy.
+The launcher puts an env file that differs from its copy back as it was at switch-on, and keeps
+the other version in `openshell/<profile>/quarantine`.
 
 ## A model endpoint changed in the sandbox
 
@@ -246,17 +217,5 @@ A key is handed out for an endpoint only when one of these holds:
 If a model's endpoint or key name is changed from inside the sandbox, the key is withheld.
 The Sandbox page shows "Model endpoint changed in the sandbox. Key withheld." with **Allow** and
 **Dismiss**.
-
-## Where the launcher keeps its copies
-
-When the sandbox is switched on, the launcher copies these into `openshell/<profile>/pins` in the
-Hermes data folder, and uses the copies until the sandbox is switched off:
-
-| Copied | From |
-|---|---|
-| The env files | `.env`, `.op.env` |
-| The sign-in files | `auth.json`, `.anthropic_oauth.json` |
-| The secret sources | The `secrets:` block of `config.yaml` |
-| The models' endpoints | `config.yaml` |
 
 Limits that concern keys are listed in [Known issues](known-issues.md#keys-and-providers).

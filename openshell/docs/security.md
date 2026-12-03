@@ -21,8 +21,9 @@ The plugin marks the profile as run elsewhere, and Hermes on this computer refus
 - **Services on this computer (Windows).** The sandbox reaches every port on the computer's own
   addresses. See [below](#services-on-this-computer-windows).
 - **The profile folder.** The sandbox can write most of it, `config.yaml` included. Hermes on
-  this computer runs what the folder holds once the sandbox is off.
-  The [review at switch-off](switching-off.md) lists those changes.
+  this computer runs what the folder holds once the sandbox is off, and it moves model files out
+  of the profile's `models` folder while the sandbox is on.
+  The [review at switch-off](switching-off.md) lists the changes to what it compares.
 - **Public pages.** After you allow Web search, Web extract or Browser, the agent can read any
   public page through the service that fetches pages for the tool.
 - **Names and sizes (Windows).** A hidden credential file cannot be opened inside the sandbox,
@@ -35,13 +36,9 @@ More limits are in [Known issues](known-issues.md).
 ## What the plugin checks on Windows before it starts
 
 Before the launcher installs or starts anything on Windows, it runs `wxc-exec --probe` and a
-`--dry-run`. Both are read-only: neither creates a container. The launcher refuses to go on
-unless the probe reports all of these:
-
-- the `base-container` tier;
-- `needsDaclAugmentation: false`. MXC would otherwise enforce grants by rewriting host file
-  permissions;
-- support for host loopback and for denied paths.
+`--dry-run`, which create no container. It refuses to go on unless the probe reports the
+`base-container` tier, `needsDaclAugmentation: false` (MXC would otherwise enforce grants by
+rewriting host file permissions) and support for host loopback and for denied paths.
 
 ## Services on this computer (Windows)
 
@@ -120,12 +117,10 @@ The plugin always tells OpenShell not to send them:
 To confirm it:
 
 ```bash
-hermes -p sbtest sandbox gateway status
+hermes -p work sandbox gateway status
 ```
 
 Look for `"openshell_telemetry": "off"`.
-The setting is the `OPENSHELL_TELEMETRY_ENABLED` line in
-`openshell/runtime/gateway/service/gateway-service.json` in the Hermes data folder.
 
 ### Usage data shared with Nous
 
@@ -142,7 +137,6 @@ While sharing is on, the launcher keeps one destination open by itself:
 | Can you remove it there | No. It is not one of your destinations or card grants. Edits and card answers leave it in place. |
 | When it goes | When sharing is turned off |
 | Who can use it | Hermes's interpreter only. Another program the agent runs (for example `curl`) is still refused for that host and raises the usual website card. |
-| When the launcher decides | When the sandbox starts and at every network update. It picks up an answer given while the sandbox runs a few seconds later, once no turn is running. |
 | Which host | The host is fixed in the plugin. The `endpoint` key in `config.yaml` is never opened. A profile whose config names another endpoint sends no usage data from inside the sandbox. |
 
 Known limit: a sandboxed agent can edit its own profile's `config.yaml` and so turn sharing on.

@@ -15,14 +15,9 @@ chat.
 | A tool's card, for example "Web extract" | A tool of that category is used for the first time | Every service the category's tools use for this profile. The card names each host. |
 
 A command that does not fail can still be refused a folder: `ls A; ls B` exits 0 when only `A` is
-refused. Such a command raises the **Folder access** card when both of these hold:
-
-- A line of its output says that access was denied, and names a path the command itself named or
-  a path below one.
-- The host has that path, outside the folders the sandbox has.
-
-The same holds for code the agent runs that catches the error and prints it.
-Any other path in the output of a command that did not fail is text and raises no card.
+refused. Such a command raises the **Folder access** card when a line of its output says that
+access was denied for a path the command itself named, and the host has that path outside the
+sandbox's folders. Any other path in such a command's output is text and raises no card.
 
 A **Folder access** card asks for the access the refused path needs:
 
@@ -30,12 +25,8 @@ A **Folder access** card asks for the access the refused path needs:
   that path.
 - **Read only** in every other case. A write to another path in the same command changes nothing.
 
-A script, a variable or code the agent runs does not show what it did with the path.
-The card then asks for **Read only**.
-If a call then fails on the same path while the sandbox can read it, a second card asks for
-**Read and write**.
-
-A file that your own account cannot read gets no second card.
+A write from a script, a variable or code the agent runs is asked for in two cards. See
+[Known issues](known-issues.md#a-write-from-a-script-or-from-code-is-asked-for-in-two-cards).
 
 ## Answer a card
 
@@ -79,16 +70,12 @@ The agent waits for your answer.
 | What happened | What is held | Longest wait |
 |---|---|---|
 | A tool call was refused and its result shows the refusal | That tool call | Two minutes |
-| A program failed without printing a refusal (`curl -s`) | That tool call, once OpenShell's own record confirms that a site it named was refused | Two minutes |
-| A command did not fail although a program in it was refused (`curl -s` piped into `head`, or `curl` followed by `echo`) | That tool call, when OpenShell's record shows a site it named refused during the command | Two minutes |
-| A command did not fail although a folder it named was refused (several folders listed in one command, one of them refused) | That tool call, when the host has the refused path outside the sandbox's folders | Two minutes |
+| A program failed without printing a refusal (`curl -s`), or a command did not fail although a program or a folder in it was refused (`curl -s` piped into `head`; several folders listed in one command, one of them refused) | That tool call, once OpenShell's record shows a site it named refused, or the host has the refused path outside the sandbox's folders | Two minutes |
 | A refusal shows in no tool result (the record comes later, or the command names no site) | The reply. The card comes from OpenShell's record a moment later, and the launcher pauses the reply. | 90 seconds |
 
 Details:
 
 - A host name alone never raises a card. OpenShell's own record must show the site refused.
-- A path in the output of a command that did not fail never raises a card by itself. Its line must
-  say that access was denied, and the command itself must name the path.
 - If nobody answers in time, the agent says what it needs and stops.
   An answer given later continues the reply.
 
@@ -103,14 +90,7 @@ The answer applies to the reply in progress.
 | A tool category that uses a sign-in or a key | Restarts the sandbox, as for a folder | 10 to 20 seconds |
 | A tool category that only uses services without a key | Loads into the running sandbox, as for a website | A few seconds |
 
-Why the differences:
-
-- The pinned OpenShell builds close open connections when they reload a policy.
-  So the launcher first stops the turn at the refused tool call, then loads the website rule.
-- Folder rules are fixed when a sandbox starts, so a folder needs a restart.
-- A credential reaches a new address only in a sandbox that starts with it.
-  So a tool category that binds a sign-in or a key to a host restarts the sandbox.
-  Removing such a grant restarts it the same way.
+Removing a tool category that uses a sign-in or a key restarts the sandbox the same way.
 
 What you see meanwhile:
 
